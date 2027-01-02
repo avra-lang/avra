@@ -15,7 +15,7 @@
 //! owns: no stamp, no address, no descriptor's number, and no spawn of
 //! the program's own run. THE WAIT GRAPH is built from a table of
 //! waits, so a live process's listing prints through the same code.
-use @std.cli.{CliResult, command, arg, flag, option}
+use @std.cli.{CliResult, Runnable, command, arg, flag, option}
 use @std.io.{read_text}
 use @std.text.{parse_int, pad_left, repeat, lines}
 use @std.avrac.core.{touch, flatten}
@@ -306,7 +306,8 @@ fn timeline_said(t: TaskTimeline) -> List<string> {
     let span = last.at - first.at
     [
         "${task_named(t.task)} — ${t.rows.length} event(s), ${waits} wait(s), ${ms_said(span)} ms from first to last",
-    ].concat(["  +${pad_left(ms_said(r.at), 10)} ms  ${r.words}" for r in t.rows])
+    ]
+        .concat(["  +${pad_left(ms_said(r.at), 10)} ms  ${r.words}" for r in t.rows])
 }
 
 // ── the shape ───────────────────────────────────────────────────
@@ -405,10 +406,11 @@ export fn waits_at(events: List<Traced>, at: int?) -> WaitGraph {
             .Park -> {
                 let src = field(e.rest, "src") ?? ""
                 if !(src.starts_with("gate:") && joined.get(key) ?? false) {
-                    waits.set(
-                        key,
-                        (waits.get(key) ?? []).concat([waited(src, field(e.rest, "arm") ?? "")]),
-                    )
+                    waits
+                        .set(
+                            key,
+                            (waits.get(key) ?? []).concat([waited(src, field(e.rest, "arm") ?? "")]),
+                        )
                 }
             },
             .Claim -> {
@@ -533,33 +535,37 @@ export fn ns_of_ms(text: string) -> int? {
 
 // ── the command ─────────────────────────────────────────────────
 
-fn run_trace(args: CliResult) -> int {
-    let asked = match asked_of(args) {
-        .Ok(a) -> a,
-        .Err(words) -> {
-            eprintln(words)
-            return 2
-        },
+type TraceCmd = {}
+
+impl Runnable for TraceCmd {
+    fn run(args: CliResult) -> int {
+        let asked = match asked_of(args) {
+            .Ok(a) -> a,
+            .Err(words) -> {
+                eprintln(words)
+                return 2
+            },
+        }
+        let path = rooted(args.arg("file"))
+        // LICENSED input.trace_file: a running program's record, and no compile answer reads it
+        let text = match read_text(path) {
+            .Ok(t) -> t,
+            .Err(_) -> {
+                eprintln(unreadable(path))
+                return 1
+            },
+        }
+        let r = read_trace(text)
+        match asked.view {
+            .Graph -> println(graph(waits_at(r.events, asked.at), asked.at)),
+            .Shape -> println(shape(r.events)),
+            .Timelines -> {
+                println(timelines_said(r, asked.task))
+                println(read_count(r.events.length, timelines(r.events).length))
+            },
+        }
+        strays_said(r)
     }
-    let path = rooted(args.arg("file"))
-    // LICENSED input.trace_file: a running program's record, and no compile answer reads it
-    let text = match read_text(path) {
-        .Ok(t) -> t,
-        .Err(_) -> {
-            eprintln(unreadable(path))
-            return 1
-        },
-    }
-    let r = read_trace(text)
-    match asked.view {
-        .Graph -> println(graph(waits_at(r.events, asked.at), asked.at)),
-        .Shape -> println(shape(r.events)),
-        .Timelines -> {
-            println(timelines_said(r, asked.task))
-            println(read_count(r.events.length, timelines(r.events).length))
-        },
-    }
-    strays_said(r)
 }
 
 /// What the command was asked to print.
@@ -603,7 +609,7 @@ export command trace {
     flag graph { description: "who waits on whom, at the trace's end or at `--at`" }
     option at { description: "with `--graph`, the instant in milliseconds from the trace's first line" }
     option task { description: "one task's timeline alone" }
-    run: run_trace
+    run: TraceCmd {}
 }
 
 // ── voices ──

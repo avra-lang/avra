@@ -19,7 +19,7 @@ use @std.avrac.compiler.{
 use @std.avrac.core.{counted}
 use @std.avrac.diagnostics.{rendered_among}
 use @std.c.{CUnit}
-use @std.cli.{CliResult, arg, command, flag}
+use @std.cli.{CliResult, Runnable, arg, command, flag}
 use @std.json.{Json, field, to_text}
 use @std.path.{file_name, joined_path}
 use @std.program.address.{SourceFileAddress}
@@ -28,19 +28,23 @@ use @std.program.query_engine.{QueryEngine, query_engine}
 use @std.text.{pad_right}
 use @std.time.{now_ns}
 
-fn run_c(args: CliResult) -> int {
-    let root = rooted(args.arg("package"))
-    let disk? = disk_at(root, "") else {
-        eprintln("avra: no std stands beside this compiler")
-        return 2
+type CCmd = {}
+
+impl Runnable for CCmd {
+    fn run(args: CliResult) -> int {
+        let root = rooted(args.arg("package"))
+        let disk? = disk_at(root, "") else {
+            eprintln("avra: no std stands beside this compiler")
+            return 2
+        }
+        let store = program_store_at(joined_path(root, ".avra-cache/tapes"))
+        let engine = query_engine(store, avra_fact_definitions(), disk.name)
+        let written = entry_written(root)
+        let entry = if written == null { null } else { disk.file_at(written!) }
+        let held = if args.has_flag("json") { said_as_json(engine, disk, entry) } else { shown(engine, disk.name, entry) }
+        store_kept(engine, store)
+        if held { 0 } else { 1 }
     }
-    let store = program_store_at(joined_path(root, ".avra-cache/tapes"))
-    let engine = query_engine(store, avra_fact_definitions(), disk.name)
-    let written = entry_written(root)
-    let entry = if written == null { null } else { disk.file_at(written!) }
-    let held = if args.has_flag("json") { said_as_json(engine, disk, entry) } else { shown(engine, disk.name, entry) }
-    store_kept(engine, store)
-    if held { 0 } else { 1 }
 }
 
 // ── For a reader ────────────────────────────────────────────────
@@ -116,15 +120,16 @@ type CarriedUnit = { unit: CUnit, at: string? }
 /// One file, and how it is compiled on every machine.
 fn unit_json(carried: CarriedUnit) -> Json {
     let u = carried.unit
-    Json.Obj(
-        [
-            field("makes", Json.Str(if u.way.bitcode { "bitcode" } else { "object" })),
-            field("package", package_json(u)),
-            field("at", if carried.at == null { Json.Null } else { Json.Str(carried.at!) }),
-            field("file", Json.Str(u.path())),
-            field("words", Json.Arr([Json.Str(w) for w in u.way.words(apple: true)])),
-        ],
-    )
+    Json
+        .Obj(
+            [
+                field("makes", Json.Str(if u.way.bitcode { "bitcode" } else { "object" })),
+                field("package", package_json(u)),
+                field("at", if carried.at == null { Json.Null } else { Json.Str(carried.at!) }),
+                field("file", Json.Str(u.path())),
+                field("words", Json.Arr([Json.Str(w) for w in u.way.words(apple: true)])),
+            ],
+        )
 }
 
 /// The package a file is of; null for the machine's.
@@ -139,5 +144,5 @@ export command c {
     description: "The C a program carries: each package that holds any, the externs it is carried for, and each file"
     flag json { description: "one JSON array of {makes, package, at, file, words}" }
     arg package { description: "the package's directory — the one the command stands in when absent" }
-    run: run_c
+    run: CCmd {}
 }

@@ -10,7 +10,7 @@
 //! THE ONE READER OF THE PIN FILES: the gate's rows (`--judge=<log>`, over a suite it ran itself, with
 //! `--out` and `--name` writing each row's files) and a lane's own run ask this, so a lone run reads a
 //! pinned red exactly as the gate does. Exit 0 the run holds, 1 it does not.
-use @std.cli.{CliResult, arg, argv, command}
+use @std.cli.{CliResult, Runnable, arg, argv, command}
 use @std.config.{flags}
 use @std.config.cli.{options_of, settings_of}
 use @std.engine.sources.{beneath, sources_on_disk}
@@ -39,43 +39,47 @@ export component TestFlags {
     flags argv()
 }
 
-fn run_test(args: CliResult) -> int {
-    let at = match settings_of<TestFlags>() {
-        .Ok(l) -> l.value,
-        .Err(u) -> {
-            eprintln(u.report())
-            return 2
-        },
-    }
-    let scope = [row_tree_relative(p) for p in args.args_of("paths")]
-    let pkg = if at.package != "" { at.package } else { row_package_of(scope.first() ?? "") }
-    if pkg == "" {
-        eprintln(row_test_no_package())
-        return 2
-    }
-    let ran = if at.judge == "" {
-        row_suite_ran(at.avra, scope)
-    } else {
-        let log? = text_at(at.judge) else {
-            eprintln(row_judge_unread(at.judge))
+type TestCmd = {}
+
+impl Runnable for TestCmd {
+    fn run(args: CliResult) -> int {
+        let at = match settings_of<TestFlags>() {
+            .Ok(l) -> l.value,
+            .Err(u) -> {
+                eprintln(u.report())
+                return 2
+            },
+        }
+        let scope = [row_tree_relative(p) for p in args.args_of("paths")]
+        let pkg = if at.package != "" { at.package } else { row_package_of(scope.first() ?? "") }
+        if pkg == "" {
+            eprintln(row_test_no_package())
             return 2
         }
-        Ran { log: log, status: at.status }
+        let ran = if at.judge == "" {
+            row_suite_ran(at.avra, scope)
+        } else {
+            let log? = text_at(at.judge) else {
+                eprintln(row_judge_unread(at.judge))
+                return 2
+            }
+            Ran { log: log, status: at.status }
+        }
+        if at.judge == "" { println(ran.log) }
+        let row = suite_judged(
+            pkg,
+            ran.log,
+            ran.status,
+            scope,
+            at.empty_passes,
+            row_pin_texts(pkg),
+            exists,
+            row_programs_owed(pkg, scope),
+        )
+        let stand = at.out == "" || row_files(at.out, at.name, row)
+        for line in row_said(row) { println(line) }
+        if row.holds() && stand { 0 } else { 1 }
     }
-    if at.judge == "" { println(ran.log) }
-    let row = suite_judged(
-        pkg,
-        ran.log,
-        ran.status,
-        scope,
-        at.empty_passes,
-        row_pin_texts(pkg),
-        exists,
-        row_programs_owed(pkg, scope),
-    )
-    let stand = at.out == "" || row_files(at.out, at.name, row)
-    for line in row_said(row) { println(line) }
-    if row.holds() && stand { 0 } else { 1 }
 }
 
 export command test {
@@ -85,7 +89,7 @@ export command test {
         variadic: true
     }
     options: options_of<TestFlags>()
-    run: run_test
+    run: TestCmd {}
 }
 
 /// A suite's log and the status its run exited with.

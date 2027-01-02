@@ -11,14 +11,18 @@ fails=0; cases=0
 find "$R" -delete 2>/dev/null; mkdir -p "$R/src/commands"
 printf '[package]\nname = "print-mix"\nversion = "0.1.0"\n' > "$R/avra.toml"
 cat > "$R/src/commands/greet.av" <<'AV'
-use @std.cli.{command, flag, CliResult}
+use @std.cli.{command, flag, Runnable, CliResult}
 
-fn run_greet(args: CliResult) -> int { if args.has_flag("loud") { 1 } else { 0 } }
+type Greet = {}
+
+impl Runnable for Greet {
+    fn run(args: CliResult) -> int { if args.has_flag("loud") { 1 } else { 0 } }
+}
 
 export command greet {
     description: "Say hello"
     flag loud { description: "shout" }
-    run: run_greet
+    run: Greet {}
 }
 AV
 cat > "$R/src/main.av" <<'AV'

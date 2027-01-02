@@ -3,7 +3,7 @@
 //! delta. A symbol's size is the distance to the next text symbol's address (`nm -n --defined-only`),
 //! which counts padding and outlined code with the symbol before it. The binary's own file size heads
 //! the table. Exit 0 sized, 1 refused, 2 usage.
-use @std.cli.{CliResult, arg, command}
+use @std.cli.{CliResult, Runnable, arg, command}
 use @std.io.{is_file, read_bytes}
 use @std.text.{fixed, text_before}
 use commands.symbols.{Symbol, nm, symbols_of}
@@ -14,24 +14,35 @@ const TOP: int = 15
 /// One table's row: what it weighs, before and after.
 export type Moved = { name: string, before: int, after: int }
 
-fn run_symsize(args: CliResult) -> int {
-    let binary = args.arg("binary")
-    let before = args.arg("before")
-    let binaries = [binary, before].filter(it != "")
-    mut weighed: List<Map<string, int>> = []
-    for b in binaries {
-        if !is_file(b) { return refused("no binary at ${b}") }
-        let s = sizes_of(nm(["-n", "--defined-only", b]))
-        if s.keys().length < 2 { return refused("${b} has no text symbols to size (stripped?)") }
-        weighed.push(s)
+type SymsizeCmd = {}
+
+impl Runnable for SymsizeCmd {
+    fn run(args: CliResult) -> int {
+        let binary = args.arg("binary")
+        let before = args.arg("before")
+        let binaries = [binary, before].filter(it != "")
+        mut weighed: List<Map<string, int>> = []
+        for b in binaries {
+            if !is_file(b) { return refused("no binary at ${b}") }
+            let s = sizes_of(nm(["-n", "--defined-only", b]))
+            if s.keys().length < 2 { return refused("${b} has no text symbols to size (stripped?)") }
+            weighed.push(s)
+        }
+        let lines = if before == "" {
+            sized_one(binary, file_bytes(binary), weighed[0])
+        } else {
+            sized_two(
+                binary,
+                before,
+                file_bytes(binary),
+                file_bytes(before),
+                weighed[0],
+                weighed[1],
+            )
+        }
+        for l in lines { println(l) }
+        0
     }
-    let lines = if before == "" {
-        sized_one(binary, file_bytes(binary), weighed[0])
-    } else {
-        sized_two(binary, before, file_bytes(binary), file_bytes(before), weighed[0], weighed[1])
-    }
-    for l in lines { println(l) }
-    0
 }
 
 export command symsize {
@@ -41,7 +52,7 @@ export command symsize {
         required: true
     }
     arg before { description: "a binary to weigh it against" }
-    run: run_symsize
+    run: SymsizeCmd {}
 }
 
 fn refused(why: string) -> int {
