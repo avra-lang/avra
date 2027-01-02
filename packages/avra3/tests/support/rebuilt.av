@@ -1,10 +1,11 @@
 //! A PROGRAM BUILT AGAIN AND AGAIN FOR A TEST: one package whose entry is written anew before each build, each program run
 //! over a store that is given, as a process of its own.
+use @std.engine.hash.{hash}
 use @std.engine.sources.{sources_on_disk}
 use @std.path.{joined_path}
-use @std.test.{in_folder, write_file}
+use @std.test.{in_folder, must, write_file}
 use tested.{standing}
-use @std.io.{list_dir, make_dirs, read_text}
+use @std.io.{exists, list_dir, make_dirs, read_text}
 use @std.process.{Env, cmd, inherited, tool}
 use @std.time.{Clock, ms, now_ms, sleep}
 use std_root.{STD_ROOT}
@@ -18,9 +19,28 @@ const Q_MANIFEST: string = "[package]\nname = \"@p/q\"\nversion = \"0.0.1\"\n\n[
 /// The row that says the package `@p/q` holds C.
 const Q_LINKED: string = "\n[link]\ndefines = [\"Q=1\"]\n"
 
+/// An edit of the engine a program is built over: what stands in its file `file`, and what stands there then.
+export type EngineEdit = { file: string, was: string, now: string }
+
+impl EngineEdit {
+    fn told() -> string { "${self.file}\n${self.was}\n${self.now}" }
+
+    /// `text` edited so; an error where it holds nothing the edit is of.
+    fn made(text: string) -> Result<string, string> {
+        if text.contains(self.was) { .Ok(text.replace(self.was, self.now)) } else { .Err("`${self.file}` holds no `${self.was}`") }
+    }
+}
+
+/// Its units' C telling of no table: what an image that lists no units runs.
+const UNTOLD: EngineEdit = EngineEdit {
+    file: "c/std_engine_units.c",
+    was: "return avra_unit_chunk(at);",
+    now: "return 0;",
+}
+
 /// A build of the package: its entry's text, that of `beside.av` where it has one, that of the package `@p/q` where it names one, that package's C files by their names, the name of the store its program runs over,
-/// the profile it is built in, its own where none is named, the words that follow `build`, and whether its engine is told of
-/// the units its image lists.
+/// the profile it is built in, its own where none is named, the words that follow `build`, whether its engine is told of
+/// the units its image lists, and what else of its engine is edited.
 export type Rebuilt = {
     main: string,
     beside: string = "",
@@ -30,6 +50,11 @@ export type Rebuilt = {
     profile: string? = null,
     words: List<string> = [],
     told: bool = true,
+    edits: List<EngineEdit> = [],
+}
+
+impl Rebuilt {
+    fn engine_edits() -> List<EngineEdit> { if self.told { self.edits } else { self.edits.concat([UNTOLD]) } }
 }
 
 /// What the program wrote at each of `builds`, one after another. It is called on the directory of its store and on the
@@ -71,7 +96,7 @@ fn written(path: string, text: string) {
 /// what it told.
 fn built_and_ran(root: string, store: string, b: Rebuilt) -> string {
     let at = standing()
-    let std = if b.told { at.std } else { untold_std(root, at.std) }
+    let std = edited_std(root, at.std, b.engine_edits())
     let out = "${root}/told-${now_ms()}.txt"
     failure_of(at.compiler, ["build", root].concat(b.words), std, b.profile) ?? failure_of(
         "${root}/build/p",
@@ -80,19 +105,20 @@ fn built_and_ran(root: string, store: string, b: Rebuilt) -> string {
     ) ?? (read_text(out) catch "it wrote no answer")
 }
 
-/// The std root `std` laid again under `root`, its engine's C telling of no table: what an image that lists no units runs.
-fn untold_std(root: string, std: string) -> string {
-    let packages = "${root}/untold/packages"
+/// The std root `std` laid again under `root`, its engine as `edits` leave it; itself where none is.
+fn edited_std(root: string, std: string, edits: List<EngineEdit>) -> string {
+    if edits.is_empty() { return std }
+    let over = "${root}/edited-${hash(edits.map(it.told()).join("\n").bytes()).spelled()}"
+    let packages = "${over}/packages"
     let engine = "${packages}/std-engine"
     let of = "${std}/std-engine"
-    let c = joined_path(engine, joined_path(sources_on_disk(of), "c/std_engine_units.c"))
-    if (read_text(c) catch "") != "" { return packages }
+    if exists(packages) { return packages }
     let _ = make_dirs(engine) catch ""
     let beside = (list_dir(std) catch [])
         .filter(it.starts_with("std-") && it != "std-engine")
         .map((name) -> "${std}/${name}")
     let _ = failure_of("ln", ["-s", ..beside, packages], std)
-    let _ = failure_of("ln", ["-s", "${std}/../runtime", "${root}/untold/runtime"], std)
+    let _ = failure_of("ln", ["-s", "${std}/../runtime", "${over}/runtime"], std)
     let _ = failure_of(
         "cp",
         [
@@ -102,7 +128,10 @@ fn untold_std(root: string, std: string) -> string {
         ],
         std,
     )
-    write_file(c, (read_text(c) catch "").replace("return avra_unit_chunk(at);", "return 0;"))
+    for e in edits {
+        let file = joined_path(engine, joined_path(sources_on_disk(of), e.file))
+        write_file(file, must(e.made(must(read_text(file)))))
+    }
     packages
 }
 
