@@ -57,7 +57,7 @@ compiler_sources_read_av() { # <package dir, relative to cwd> ...
 }
 
 # Whether a package stands at a directory: it has a manifest, or the sources of one.
-compiler_sources_stands() { [ -f "$1/avra.toml" ] || [ -d "$1/src" ]; }
+compiler_sources_stands() { [ -f "$1/avra.toml" ] || [ -d "$1/src" ] || { set -- "$1"/*.av; [ -f "$1" ]; }; }
 
 # Every package the entries reach by a `use`, themselves among them, whether it stands or not: read a step at a time.
 compiler_sources_reached() { # <entry package ...>, from the root

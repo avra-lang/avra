@@ -326,7 +326,7 @@ library() {
     app=$!
     curl -sS --retry 20 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$VISITED/login" 2>/dev/null
     sh /tmp/library/visit.sh "$VISITED" >/tmp/said 2>&1
-    says /tmp/library/visit.expected "the library answers a visit" "the library answers a visit otherwise"
+    says /tmp/library/visit.said "the library answers a visit" "the library answers a visit otherwise"
     kill -TERM $app
     wait $app
     if curl -sS "http://127.0.0.1:$VISITED/login" >/tmp/said 2>&1; then wrong "the library answers after it was told to stop"; else ok "the library stops when it is told to"; fi
