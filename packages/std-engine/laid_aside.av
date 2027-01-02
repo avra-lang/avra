@@ -7,10 +7,11 @@ use @std.engine.encoding.{Encoded}
 use @std.engine.graph.{EngineLaid, EngineOver, EngineOverMoved}
 use @std.engine.hash.{EngineHash, hash}
 
-/// How laying a frontier anew stands: owed to a job beside the runs, or such a job is at work, and then no run lays one itself,
-/// however much it plays back.
+/// How laying a frontier anew stands: nothing is known of a job; one comes after this run, and lays what it owes; owed to it; or one is at
+/// work now, and then no run lays one itself, however much it plays back.
 export enum EngineLaying {
     None
+    Comes
     Owed
     Beside
 }
@@ -49,17 +50,25 @@ export fn shown(h: EngineHash?) -> string { h?.spelled()?.substring(0, SHOWN) ??
 export const ANOTHERS: string = " of another compiler's"
 
 impl Engine {
-    /// What this engine knows over the columns it resumed, as a frontier resting on them. None where it resumed none or what ships, where
+    /// What this engine knows over the columns it resumed, as a frontier resting on them. None where it resumed none, where
     /// what it learned beyond what it resumed has outgrown a share of them, where all it knows over them has outgrown
     /// them, or where playing that back run after run has cost `LAID_HERE` times what laying them does. Once playing it
     /// back is dear, laying them is owed: a job beside the runs does it (`laid_aside`), and the run that keeps does it only
     /// where no such job came to its end, and none is at work.
+    /// Columns that ship are another program's, so laying this one's is owed from its first run, which leaves it to the job where one
+    /// comes; the run after it that finds none came and none at work lays them.
     fn over_resumed() -> EngineFrontier? {
         let laid? = self.graph.get().laid else { return null }
-        if self.begun_elsewhere() { return null }
-        let over = self.graph.get().over(self.keeps)
-        let now = self.revision.get()
+        let first = self.begun_elsewhere()
         let beside = self.laying.get() == .Beside
+        let left = beside || first && self.laying.get() == .Comes
+        if (self.chain_taken.get()?.shipped ?? false) && !left { return null }
+        let over = self.graph.get().over(self.keeps)
+        if first {
+            self.laying.set(.Owed)
+            return self.frontier_of(laid.blob, over)
+        }
+        let now = self.revision.get()
         if (over.size() - self.graph.get().resumed) * OVER_SHARE > laid.count ||
             over.size() > laid.count ||
             !beside && played_out(over, now, laid.count) { return null }
@@ -75,7 +84,7 @@ impl Engine {
         let there = self.store.named(frontier_key(name))
         if there == null ||
             there == up.at.blob ||
-            there != self.store.named(laid_anew_key(up.frontier.columns)) { return false }
+            there != self.store.named(laid_anew_key(name, up.frontier.columns)) { return false }
         let little = f.columns == up.frontier.columns &&
             f.places == up.frontier.places &&
             up.image == self.running_image()?.print &&
@@ -125,7 +134,7 @@ impl Engine {
         let taken? = self.taken_whole(from) else { return .NotOwed(0, 0) }
         let graph? = self.graph_of(taken.frontier) else { return .NotOwed(0, 0) }
         let under? = graph.laid else { return .NotOwed(0, 0) }
-        if !is_dear(taken.frontier.over.looks(under), under.count) {
+        if !taken.shipped && !is_dear(taken.frontier.over.looks(under), under.count) {
             return .NotOwed(taken.frontier.over.learned.length, under.count)
         }
         if !room(under.count) { return .NoRoom }
@@ -174,8 +183,11 @@ impl Engine {
         self.layings_owed_moved((all) -> all.filter(it != one))
     }
 
-    /// The first whose laying is owed, as this process last read the store: none where none is.
-    fn laying_owed() -> EngineLayingOwed? { self.layings_owed().first() }
+    /// The first whose laying is owed as the store stands now, whoever told it: none where none is.
+    fn laying_owed() -> EngineLayingOwed? {
+        self.store.refreshed()
+        self.layings_owed().first()
+    }
 
     /// Those owed as the store holds them now kept as `moved` makes them, in turn; nothing written where that is how they stand.
     fn layings_owed_moved(moved: fn(List<EngineLayingOwed>) -> List<EngineLayingOwed>) {
@@ -231,7 +243,7 @@ impl Engine {
                 ],
             )
             .filter((k) -> stood.any((h) -> self.store.named(k) == h))
-        self.store.name(laid_anew_key(laid.taken.frontier.columns), now)
+        self.store.name(laid_anew_key(laid.name, laid.taken.frontier.columns), now)
         self.written_told()
         self.named_anew(self.frontier_names(), () -> { for k in at { self.store.name(k, now) } })
         !at.is_empty()
@@ -350,8 +362,8 @@ fn is_much(looks: int, count: int) -> bool { is_dear(looks, count) || looks > MU
 /// How much of a graph's name is shown.
 const SHOWN: int = 8
 
-/// The name the frontier is told under that was laid anew from one over the columns `h`.
-fn laid_anew_key(h: EngineHash) -> EngineHash { hash("laid anew ${h.spelled()}".bytes()) }
+/// The name the frontier is told under that was laid anew from `name`, one over the columns `h`: many programs may stand over the same.
+fn laid_anew_key(name: string, h: EngineHash) -> EngineHash { hash("laid anew ${h.spelled()} ${name}".bytes()) }
 
 /// Whether playing `over` back, run after run up to the revision `now`, has cost more than `LAID_HERE` times what laying the
 /// `count` places it stands over does.

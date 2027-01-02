@@ -267,7 +267,7 @@ export fn over_store<T>(
         "the next job started aside",
         () -> {
             // told before its job starts, so whoever waits for the store to be at rest finds it owed or being laid
-            if in_force().laying.get() == .Owed && (in_tool() || starts_jobs()) { in_force().laying_owed_told(kept, root, first: !in_tool()) }
+            if in_force().laying.get() == .Owed && jobs_come() { in_force().laying_owed_told(kept, root, first: !in_tool()) }
             // whoever lays a graph starts the job after it
             if !laid_now() { started_after(aside()) }
         },
@@ -360,6 +360,14 @@ export fn image_owed(dir: string) -> bool {
 
 /// What a build of `asked` starts once it has answered: the package's image laid again where that is owed, else the store's own job.
 export fn job_after(asked: BuildAsked) -> List<string> { if image_owed(asked.root) { [LAY_ASIDE, asked.root] } else { [COLLECT_ASIDE] } }
+
+/// What the command that kept the frontier `kept` of the package at `root` would have started, had no graph been owed: asked by the job that
+/// laid it, which placed no package.
+fn job_after_laid(kept: string, root: string) -> List<string> {
+    let package? = if kept == BUILT { named_at(root) } else { null } else { return [COLLECT_ASIDE] }
+    let _ = AvraPackage.lying_at(package, root)
+    job_after(BuildAsked { root: root, dir: root, file: null })
+}
 
 /// What a build of `asked` does once all it learned is kept: what it did left where it was asked for, and the library its package's
 /// tests share begun beside it, where this is the test of a package that has none.
@@ -786,7 +794,7 @@ export fn c_compiled(std: string, package: string, dir: string) -> int {
 /// where it was, 1 where it was not. One such job a store at a time, and what it lays is told as owed until it has begun: one overtaken
 /// by a run that kept much meanwhile tells it again and starts the next, never from the graph it began from itself, which lays what that run kept and is told how many in a row were
 /// `overtaken` before it; where the machine has no room for it, the next run asks again. After it come the others told as owed, one after
-/// another. The store's compaction comes after the last, never beside it.
+/// another. What a build would have started comes after the last, never beside it.
 export fn graph_laid_aside(kept: string, dir: string, overtaken: int = 0) -> int {
     let at = machine_store(STORE)
     if !exists(at.of) { return 1 }
@@ -809,7 +817,7 @@ export fn graph_laid_aside(kept: string, dir: string, overtaken: int = 0) -> int
     if again && starts_jobs() {
         started_aside([GRAPH_ASIDE, kept, dir, "--${OVERTAKEN}", "${overtaken + 1}"], NICE)
     } else {
-        started_after([COLLECT_ASIDE])
+        started_after(job_after_laid(kept, dir))
     }
     store.closed()
     if named { 0 } else { 1 }
@@ -830,8 +838,9 @@ fn laying_turn(at: EnginePath) -> AppendFile? { turn_of(at, "laying") }
 /// The file of the store at `at` whose one writer is the process that does the job `job`.
 fn turn_of(at: EnginePath, job: string) -> AppendFile? { opened_for_append(joined_path(at.of, job)) catch null }
 
-/// The engine in force told where another process lays a graph anew now, so what it keeps lays none itself.
-fn beside_heard() { if laid_now() { in_force().laying.set(.Beside) } }
+/// The engine in force told where another process lays a graph anew now, so what it keeps lays none itself, and else where a job comes after
+/// this one that lays what it owes.
+fn beside_heard() { if laid_now() { in_force().laying.set(.Beside) } else if jobs_come() { in_force().laying.set(.Comes) } }
 
 /// `keep` run, which keeps the frontier `kept` of the program at `root`, by a command over many programs: a laying it owes is told, and
 /// once the `last` of them is kept a job beside this process lays them one after another.
@@ -863,6 +872,9 @@ fn started_owed() -> bool {
 
 /// Whether this process starts jobs: the build that asked for a tool starts the tool's, and one run alone starts none.
 fn starts_jobs() -> bool { !in_tool() && env(ALONE) == null }
+
+/// Whether a job comes after this process: its own, or for a tool the one of the build that asked for it.
+fn jobs_come() -> bool { in_tool() || starts_jobs() }
 
 /// This compiler given `words` started beside this build `nice` below its own priority, in a process group of its own that outlives
 /// this one: never waited for, holding none of its streams, and a start the system refuses is no build's failure.

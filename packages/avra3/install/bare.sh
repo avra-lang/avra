@@ -321,13 +321,36 @@ updated() {
     wrong "a release keeps its answers in a store of its own"
 }
 
+# How many questions the library's first build over the stores under $1 worked out for the first time, and in $2 how many of each query. On one
+# core: where several share the work, a question two of them meet counts twice.
+worked_first() {
+    cp -R "$TREE/packages/avra3/install/library" "$2.app"
+    AVRA_WORK_AHEAD_CORES=1 AVRA_MACHINE_STORE_DIR=$1 "$AVRA" build "$2.app" --time >/tmp/said 2>&1
+    awk '/ worked +found +again +query$/ { on = 1; next } on && !NF { exit } on { print $6, $3 - $5 }' /tmp/said >"$2"
+    sed -n 's/.* questions worked out: \([0-9]*\) for the first time.*/\1/p' /tmp/said
+}
+
+# A first build over the stores under $1, which another release left, works out no question that one over stores of nobody's does not; where it
+# does, it names the queries, those with the most first.
+update_held() {
+    updated=$(worked_first "$1" /tmp/updated)
+    [ -n "$updated" ] || { wrong "the library's first build after an update tells what it worked out"; return; }
+    fresh=$(worked_first "$(mktemp -d)" /tmp/fresh)
+    [ -n "$fresh" ] || { wrong "the library's first build after an install tells what it worked out"; return; }
+    if [ "$updated" -le "$fresh" ]; then ok "a first build works out $updated questions after an update, $fresh after an install"; return; fi
+    awk 'FNR == NR { had[$1] = $2; next } $2 > had[$1] { print $2 - had[$1], "more of", $1 }' /tmp/fresh /tmp/updated | sort -rn >/tmp/said
+    wrong "a first build works out $updated questions after an update, and $fresh after an install"
+}
+
 # A web app as a user writes one — a login, two linked records in SQLite, forms, a JSON API, tests of its own — tested, built as
 # one file, visited, and told to stop.
 library() {
     STORED=$(mktemp -d)
     first_asked check $FIRST_CHECK_MOST "$FIRST_CHECK_GOAL"
     updated
+    cp -R "$STORED" "$STORED.left"
     first_asked build $FIRST_BUILD_MOST "over the store another release left"
+    update_held "$STORED.left"
     cp -R "$TREE/packages/avra3/install/library" /tmp/library
     well "the library's own tests" "$AVRA" test /tmp/library
     if ! "$AVRA" build /tmp/library link=whole >/tmp/built 2>/tmp/said; then
