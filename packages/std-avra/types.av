@@ -44,6 +44,7 @@ use features.str_lit.shows.{SHOWN_AS}
 use features.str_lit.voices.{hole_unshown}
 use features.loops.voices.{LOOP_ONE_NAME, unwalked}
 use features.declarations.twice.{declared_twice}
+use features.generics.bound_members.{AvraLayers as BoundLayers}
 use features.generics.binders.{AvraBinders, binders_in, opens_in, own_bounds, self_read}
 use features.dyn.types.{IMPL, impl_relation}
 use features.keys.types.{KEYED, key_lift, key_relation}
@@ -255,6 +256,8 @@ export type AvraDeclaredTypes = {
     bounded: Map<SyntaxHead, List<SyntaxType>> = {},
     /// The traits bounding each of a type's own parameters, by place: what an impl of the type binds its own by.
     bounds: Map<SyntaxHead, List<List<SyntaxType>>> = {},
+    /// Of `Self`, the trait whose fns a definition writes, over its own parameters: read for a member before any other.
+    within: Map<SyntaxHead, SyntaxType> = {},
     /// A definition's own type parameters, by name: types it names that no declaration does.
     parameters: List<SyntaxHead> = [],
     /// Each type, enum, trait and const declared twice, itself or through a generator, by head: the written files that do.
@@ -410,6 +413,8 @@ export type AvraTypeEntry = {
     spreads: List<AvraTypeMember> = [],
     bounded: List<SyntaxType>? = null,
     bounds: List<List<SyntaxType>>? = null,
+    /// Of `Self`, the trait whose fns the definition writes.
+    within: SyntaxType? = null,
     /// Whether it is a type parameter of the definition the layer is read in.
     parameter: bool = false,
     /// Whether its members are read a file at a time (members_apart.av).
@@ -669,6 +674,8 @@ impl AvraLayers {
     /// The members named `n` the type `t` has: those a layer declares for it, else its bounds', else those every enum whose
     /// variants carry nothing has. A method declared takes no property's place: a call reaches the one, a bare read the other.
     fn members_of(t: SyntaxHead, n: string) -> List<AvraTypeMember> {
+        let written = self.members_within(t, n)
+        if !written.is_empty() { return written }
         let declared = self.declared_named(t, n)
         if !declared.is_empty() { return if declared.any(it.property) { declared } else { declared.concat(self.listed_members(t, n).filter(it.property)) } }
         let bound = self.bound_members(t, n)
@@ -767,21 +774,6 @@ impl AvraLayers {
 
     /// Whether the type `t` is declared an enum over no parameters whose every variant carries nothing.
     fn listed(t: SyntaxHead) -> bool { self.entries(t).find(it.lays)?.listed ?? false }
-
-    /// The members `n` the type parameter `t` reads through the traits that bound it: none where nothing bounds it.
-    fn bound_members(t: SyntaxHead, n: string) -> List<AvraTypeMember> {
-        let held? = self.first(t, it.bounded != null) else { return [] }
-        [self.bound_member(m, b) for b in held.bounded! for h in [b.head()] if h != null for m in self.nearest_named(h!, n)]
-    }
-
-    /// The member `m` of the trait the bound `b` applies, each of the trait's parameters read as the argument `b` fills
-    /// it with: `m` as declared where `b` fills none, or other than the trait's arity.
-    fn bound_member(m: AvraTypeMember, b: SyntaxType) -> AvraTypeMember {
-        let params = self.answered(b.head()!, (e) -> e.params) ?? []
-        if b.args().is_empty() || params.length != b.args().length { return m }
-        let args = b.args()
-        m with { scheme: m.scheme with { ty: m.scheme.ty.mapped_params((at) -> if at < args.length { args[at] } else { null }) } }
-    }
 
     /// The signature the first layer to answer `h` gives the value of that name, else the type of it read as a value — an
     /// alias's, that of the type it is, over its own parameters: none where neither is, nor where a value of the name leaves
@@ -1264,6 +1256,7 @@ impl AvraDeclaredTypes {
             spreads: [m for _n, ms in self.membership(h) for m in ms if m.property && avra_spread_of(m.scheme.ty) != null],
             bounded: self.bounded.get(h),
             bounds: self.bounds.get(h),
+            within: self.within.get(h),
             parameter: self.parameters.contains(h),
             hidden: self.hidden.contains(h),
             whole: self.whole.contains(h),

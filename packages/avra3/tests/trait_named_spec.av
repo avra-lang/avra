@@ -1,0 +1,121 @@
+// A `quote` names a trait by a placeholder as it names a type, by the compiler this test was made by: the trait it makes is
+// filled and called, each of two is its own, and a name that is none or is taken is refused in the words a type's is.
+use tested.{standing}
+use @std.process.{cmd, inherited, tool}
+use @std.test.{all_of, in_folder, same, write_file}
+use std_root.{STD_ROOT}
+
+let _ = standing()
+
+const MANIFEST: string = "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"main.av\"\n"
+
+/// A generator making, of the type it stands on, what `quoted` writes under the name `named`.
+fn generator(named: string, quoted: string) -> string {
+    [
+        "use @std.meta.{Declared, Type, beside, literal}",
+        "export fn told(t: Type) -> Declared {",
+        "    let own = \"${named}\"",
+        "    Declared { made: [beside(t, quote { ${quoted} })] }",
+        "}",
+        "",
+    ].join("\n")
+}
+
+/// A trait over one type, told of the type it stands beside: its own fn reads what fills it, and says whose it is.
+const FILLED: string = [
+    "trait \${own}<P> {",
+    "    fn held() -> P",
+    "    fn words() -> string { \${literal(t.name)} + \" \${self.held()}\" }",
+    "}",
+    "impl \${own}<int> for \${t} { fn held() -> int { self.n } }",
+].join("\n")
+
+/// What the program at `path` says over `args`, on either channel; or why it did not run.
+fn said_by(path: string, args: List<string>) -> string {
+    let t = match tool(path) { .Ok(t) -> t, .Err(e) -> { return e.describe().message } }
+    match (cmd(t, args) with { env: inherited().with_var(STD_ROOT, standing().std) }).outcome() {
+        .Ok(o) -> "${o.out.stdout}\n${o.out.stderr}".trim(),
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// What the compiler says over `verb` of a program `main` beside the generator `gen`.
+fn told(verb: string, gen: string, main: string) -> string {
+    in_folder(
+        (root) -> {
+            write_file("${root}/avra.toml", MANIFEST)
+            write_file("${root}/gen.av", gen)
+            write_file("${root}/main.av", "use gen.{told}\n${main}\n")
+            said_by(standing().compiler, [verb, root])
+        },
+    )
+}
+
+/// The words of each refusal a check says, past where it stands.
+fn refused(gen: string, main: string) -> string {
+    told("check", gen, main)
+        .split("\n")
+        .filter(it.contains("error["))
+        .map((l) -> l.substring(l.index_of("error[") ?? 0, l.length))
+        .join(" | ")
+}
+
+/// One marked type, and nothing read of what is made of it.
+const ONE: string = "@told\ntype One = { n: int }"
+
+spec "a trait a generator names" {
+    then "is filled, called and named as a bound, and each of two is its own" {
+        same(
+            told(
+                "run",
+                generator("\${t.name}Told", FILLED),
+                "@told\ntype One = { n: int }\n@told\ntype Two = { n: int }\nfn first<T: OneTold<int>>(x: T) -> string { x.words() }\nfn second(x: dyn TwoTold<int>) -> string { x.words() }\nprintln(first(One { n: 1 }))\nprintln(second(Two { n: 2 }))",
+            ),
+            "One 1\nTwo 2",
+        )
+    }
+    then "is no bound the type beside it fills" {
+        same(
+            refused(
+                generator("\${t.name}Told", FILLED),
+                "@told\ntype One = { n: int }\n@told\ntype Two = { n: int }\nfn first<T: OneTold<int>>(x: T) -> string { x.words() }\nprintln(first(Two { n: 2 }))",
+            ),
+            "error[generics.bound_unmet]: `Two` does not implement `OneTold<int>`, which `first` needs for its `T`",
+        )
+    }
+    then "by a word that is no name is refused where a type's is" {
+        all_of(
+            [
+                same(
+                    refused(generator("9lives", "trait \${own} { fn held() -> int }"), ONE),
+                    "error[syntax.expected]: expected a name",
+                ),
+                same(
+                    refused(generator("9lives", "type \${own} = { held: int }"), ONE),
+                    "error[syntax.expected]: expected a name or \"_\"",
+                ),
+            ],
+        )
+    }
+    then "by a name the file writes is refused in the words a type's is" {
+        let taken = "error[declarations.made_twice]: p.gen generates `OneTold` here, and this file already declares it"
+        all_of(
+            [
+                same(
+                    refused(
+                        generator("\${t.name}Told", "trait \${own} { fn held() -> int }"),
+                        "${ONE}\ntrait OneTold { fn other() -> int }",
+                    ),
+                    taken,
+                ),
+                same(
+                    refused(
+                        generator("\${t.name}Told", "type \${own} = { held: int }"),
+                        "${ONE}\ntype OneTold = { other: int }",
+                    ),
+                    taken,
+                ),
+            ],
+        )
+    }
+}

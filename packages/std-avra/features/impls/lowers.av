@@ -14,7 +14,7 @@ use verbs.{AvraLowering as VerbsLowering}
 fn methods_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
     AvraCallSite,
 > {
-    cx.owned_by(e, args).sites_within(e, at)
+    cx.owned_by(e, cx.impl_owner(args.drop(1))).sites_within(e, at)
 }
 
 /// A trait's sites: its fns', and those of the seats' defaults of a fn it writes no body for, under its name.
@@ -22,7 +22,7 @@ fn methods_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSi
 fn statics_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
     AvraCallSite,
 > {
-    let inner = cx.owned_by(e, args)
+    let inner = cx.owned_by(e, cx.head(cx.text(args[1])))
     [c for s in cx.statics_in(args[0]).concat(cx.defaults_in(args[0])) for c in inner.sites_within(s, at)]
         .concat(
             [c for f in cx.seats_left_in(args[0]) if f.block() == null for c in inner.sites_of_body(f.at, f.word()!.written(), at)],
@@ -39,7 +39,7 @@ fn selfish(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? {
 /// An `impl`: each fn in its block lowered as a method of the type it is for.
 @lowering
 fn methods(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
-    let inner = cx.owned_by(e, args)
+    let inner = cx.owned_by(e, cx.impl_owner(args.drop(1)))
     for n in cx.nodes(args[0]) { let _ = inner.lowered(n) }
     null
 }
@@ -48,7 +48,7 @@ fn methods(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
 /// defaults, filed as a generic over the `Self` of each type that takes it.
 @lowering
 fn statics(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
-    let inner = cx.owned_by(e, args)
+    let inner = cx.owned_by(e, cx.head(cx.text(args[1])))
     for s in cx.statics_in(args[0]).concat(cx.defaults_in(args[0])) { let _ = inner.lowered(s) }
     for f in inner.seats_left_in(args[0]) {
         cx.on_call.generics.put(
@@ -69,20 +69,16 @@ fn statics(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
 export fn selfless() -> AvraVoice { IMPLS_SELF_OUTSIDE.said({}) }
 
 export impl AvraLowering {
-    /// The head an `impl` whose type is written first at `named` is for, the name read as this file reads it; none where
-    /// it names none.
-    fn impl_owner(named: List<int>) -> SyntaxHead? {
-        let at? = named.first() else { return null }
+    /// The head an `impl` is for, its names `named` as written, the first standing for it, read as this file reads it;
+    /// none where it names none.
+    fn impl_owner(named: List<SyntaxLowered>) -> SyntaxHead? {
+        let at? = named.flat_map(self.nodes).first() else { return null }
         let written? = avra_spelled(self.file.meant.tree, at).head() else { return null }
         self.head(written.name())
     }
 
-    /// Whether a node under `e` stands outside the quote's text: a hole.
-    /// This context inside the impl or trait `e`, whose lowering's `args` are its body, then the names its owner
-    /// may be written by — the first standing for it.
-    fn owned_by(e: int, args: List<SyntaxLowered>) -> AvraLowering {
-        self with { impl_at: e, impl_head: self.impl_owner([n for a in args.drop(1) for n in self.nodes(a)]) }
-    }
+    /// This context inside the impl or trait `e`, whose fns are `owner`'s.
+    fn owned_by(e: int, owner: SyntaxHead?) -> AvraLowering { self with { impl_at: e, impl_head: owner } }
 
     /// The `static fn` statements of the block `body` stands for.
     fn statics_in(body: SyntaxLowered) -> List<int> {

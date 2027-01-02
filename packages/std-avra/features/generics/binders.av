@@ -46,9 +46,10 @@ export type AvraBinder = {
 }
 
 /// The binders of a definition's tree, each before any it stands within, and the type `Self` reads as in it: as a value in a
-/// trait, whatever takes it; anywhere in an impl, the one it is for.
+/// trait, whatever takes it; anywhere in an impl, the one it is for. `within` is the trait it writes the fns of, over the
+/// trait's own parameters: none where it writes no trait, or more than one.
 @Encoded
-export type AvraBinders = { binders: List<AvraBinder> = [], itself: SyntaxType? = null }
+export type AvraBinders = { binders: List<AvraBinder> = [], itself: SyntaxType? = null, within: SyntaxType? = null }
 
 impl AvraBinder {
     /// The head its parameter `name` is.
@@ -81,7 +82,7 @@ impl AvraBinders {
     /// The layer the definition reads its type parameters in: each binder's own, with every trait that bounds it — a
     /// bound parameter known whole, with the members its traits declare and no other — and one a union bounds as a name
     /// standing over that union, read by its members.
-    fn declared() -> AvraDeclaredTypes { if self.binders.is_empty() && self.itself == null { AvraDeclaredTypes {} } else { self.bound_layer() } }
+    fn declared() -> AvraDeclaredTypes { if self.binders.is_empty() && self.itself == null && self.within == null { AvraDeclaredTypes {} } else { self.bound_layer() } }
 
     /// What `declared` answers where a type parameter is bound. COST: no other definition comes here, so an edit of it types
     /// the generic ones again alone.
@@ -105,6 +106,7 @@ impl AvraBinders {
             parameters: [b.head(p) for b in self.binders for p in b.params],
             owned: self.selves(true),
             aliases: self.selves(false),
+            within: if self.within == null { {} } else { {SELF_TYPE: self.within!} },
         }
     }
 
@@ -122,6 +124,19 @@ export fn binders_in(t: SyntaxTree, seen: AvraLayers, head: fn(string) -> Syntax
     AvraBinders {
         binders: [b for s in statements(t) for d in [s.decl()] if d != null for b in statement_binders(t, d!, seen, head)],
         itself: statements(t).find_map((s) -> itself_in(t, s.decl(), seen, head)),
+        within: trait_within(t, head),
+    }
+}
+
+/// The one trait the tree `t` declares, over its own parameters, each name read as `head` places it; none where it declares
+/// none, or several.
+fn trait_within(t: SyntaxTree, head: fn(string) -> SyntaxHead) -> SyntaxType? {
+    match [d! for s in statements(t) for d in [s.decl()] if d?.trait_() != null] {
+        [d] -> made_type(
+            head(d.trait_()!.ident()?.written() ?? ""),
+            params_of(own_tparams(d)).map((p) -> made_type(head(p))),
+        ),
+        _ -> null,
     }
 }
 
