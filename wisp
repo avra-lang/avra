@@ -3,7 +3,7 @@
 #
 #   ./wisp <command> [args…]               stdin and the status pass through
 #   ./wisp --path                          where the binary stands, built if need be
-#   ./wisp --key                           the package's key: a hash of its manifest and src/, tests aside, as
+#   ./wisp --key                           the package's key: a hash of its files, tests aside, as
 #                                          the tree holds them (git's where the tree is the index)
 #   ./wisp --compiler <avra3> <command> …   build with that compiler when no binary stands for the key
 #   ./wisp release <fetch|latest|install|key-of|probe|route> …
@@ -26,7 +26,7 @@ package=packages/wisp
 # than served from an older source.
 key() {
     if git rev-parse --git-dir >/dev/null 2>&1; then
-        set -- "$package/avra.toml" "$package/src" ":(exclude,glob)$package/**/tests/**"
+        set -- "$package" ":(exclude,glob)$package/**/tests/**"
         files=$(git ls-files -s -- "$@")
         [ -n "$files" ] || { echo "wisp: git lists no $package here" >&2; exit 1; }
         moved=$(git diff --name-only -- "$@"; git ls-files -o --exclude-standard -- "$@")
@@ -39,7 +39,7 @@ key() {
             [ ! -f "$f" ] || printf '%s %s\n' "$(git hash-object -- "$f")" "$f"
         done | { echo "the working tree"; cat; } | git hash-object --stdin
     else
-        files=$(find "$package/avra.toml" "$package/src" -type f -not -path '*/tests/*' | sort)
+        files=$(find "$package" -type f -not -path '*/tests/*' -not -path "$package/build/*" | sort)
         [ -n "$files" ] || { echo "wisp: no $package here" >&2; exit 1; }
         for f in $files; do printf '%s ' "$f"; cksum < "$f"; done | cksum | tr -d ' '
     fi

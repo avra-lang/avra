@@ -38,9 +38,9 @@ browser() {
         || { echo "ui-bench: SKIPPED the browser half — no Firefox (FIREFOX names one)"; return 0; }
     for n in $sizes; do
         d="$work/web_$n"; mkdir -p "$d"; cp -R "$tree/tools/ui-bench" "$d/ui-bench"
-        sed "s/^fill([0-9]*)\$/fill($n)/" "$tree/tools/ui-bench/main.av" > "$d/ui-bench/src/main.av"
+        sed "s/^fill([0-9]*)\$/fill($n)/" "$tree/tools/ui-bench/main.av" > "$d/ui-bench/main.av"
         if [ "${MODE:-}" = windowed ]; then
-            sed "s/^mount(view)\$/mount(view_windowed)/; s/^use @ui.bench.{\(.*\)}\$/use @ui.bench.{\1, view_windowed}/" "$d/ui-bench/src/main.av" > "$d/ui-bench/src/m.av" && mv "$d/ui-bench/src/m.av" "$d/ui-bench/src/main.av"
+            sed "s/^mount(view)\$/mount(view_windowed)/; s/^use @ui.bench.{\(.*\)}\$/use @ui.bench.{\1, view_windowed}/" "$d/ui-bench/main.av" > "$d/ui-bench/m.av" && mv "$d/ui-bench/m.av" "$d/ui-bench/main.av"
         fi
         "$avra" build --release --target wasm "$d/ui-bench" >"$d/out.txt" 2>"$d/err.txt" || { cat "$d/err.txt"; echo "ui-bench: the web bench did not build"; return 1; }
         wasm=$(tail -1 "$d/out.txt")

@@ -12,14 +12,17 @@ workloads="c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13"
 [ "$rounds" -ge 1 ] || { echo "bench-collections: ROUNDS must be at least 1" >&2; exit 1; }
 mkdir -p "$out"
 
+cd "$root"
+. "$root/tools/lib/avra3.sh"
 for c in $workloads; do
-    "$root/build/avra" build "$here/$c" > /dev/null 2> "$out/$c.build" || { cat "$out/$c.build"; exit 1; }
+    ln -sf "$(made "benchmarks/collections/collections/$c")" "$out/$c"
+    [ -x "$out/$c" ] || exit 1
 done
 (cd "$here/rust" && RUSTFLAGS="-C target-cpu=native" cargo build -q --release --locked)
 
 # One run of workload $2 under engine $1, its lines prefixed by the engine.
 run() {
-    case $1 in avra) bin=$here/$2/src/main ;; rust) bin=$here/rust/target/release/$2 ;; esac
+    case $1 in avra) bin=$out/$2 ;; rust) bin=$here/rust/target/release/$2 ;; esac
     "$bin" > "$out/one" || { echo "bench-collections: $1 $2 exited $?" >&2; exit 1; }
     sed "s/^/$1 /" "$out/one" >> "$out/raw"
 }
