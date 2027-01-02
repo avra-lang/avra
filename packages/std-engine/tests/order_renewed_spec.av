@@ -1,0 +1,129 @@
+// A program is asked by what names all its parts: once there is a part more it is asked anew, and the one before it by nobody.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EngineMemoryStore, memory_store}
+use @std.test.{same}
+
+@Encoded
+type Number = { n: int }
+
+/// The part that answers by what the input holds.
+const MOVED: int = 7
+
+/// How many links there are, each of which reads the one below it, and answers as that does.
+const LINKS: int = 300
+
+/// How many more read each part, all of which the whole reads.
+const READERS: int = 5
+
+fn asking(query: string, n: int) -> EngineAsk { EngineQuestion { query: query, arguments: Number { n: n }.saved() }.keyed() }
+
+fn told(e: Engine, query: string, n: int) -> int { Number.from_saved(e.asked(asking(query, n)))!.n }
+
+fn defined(query: string, run: fn(Engine, int) -> int) -> EngineDefinition {
+    EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: false,
+        run: (e, a) -> Number { n: run(e, Number.from_saved(a)!.n) }.saved(),
+    }
+}
+
+/// The whole of so many parts: what reads each part, and that one which reads what the input `holds`. One part alone answers by it.
+fn definitions(holds: int) -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "input",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> Number { n: holds }.saved(),
+            stamp: (_e, _a) -> holds,
+        },
+        defined(
+            "part",
+            (e, n) -> {
+                let held = told(e, "input", 0)
+                n + if n == MOVED { held } else { 0 }
+            },
+        ),
+        defined(
+            "link",
+            (e, n) -> if n == 0 { 0 * told(e, "input", 0) } else { told(e, "link", n - 1) },
+        ),
+        defined("end", (e, n) -> n + told(e, "link", LINKS)),
+        defined("reader", (e, n) -> told(e, "part", n / READERS)),
+        defined(
+            "whole",
+            (e, parts) -> (0..parts * READERS).fold(0, (sum, n) -> sum + told(e, "reader", n)),
+        ),
+    ]
+}
+
+/// What one build came to: its answer, how many it left in doubt, and how many reads and readers its order looked at.
+type Built = { said: int, left: int, looks: int }
+
+impl Built { fn shown() -> string { "${self.said}: ${self.left} left in doubt" } }
+
+/// The builds of `query`, each of one number where the input holds another, every one over what the one before it kept.
+fn built(query: string, builds: List<List<int>>) -> List<Built> {
+    let store = memory_store()
+    [built_once(store, query, b[0], b[1]) for b in builds]
+}
+
+fn built_once(store: EngineMemoryStore, query: string, n: int, holds: int) -> Built {
+    let e = Engine.opened(store, definitions(holds))
+    e.by_the_order()
+    e.resumed("w")
+    let said = told(e, query, n)
+    let owed = e.graph.get().owed
+    let out = Built { said: said, left: owed.left.get(), looks: owed.looks.get() }
+    e.kept_frontier("w")
+    out
+}
+
+fn shown(builds: List<Built>) -> string { builds.map(it.shown()).join("\n") }
+
+spec "a whole asked anew for a part more" {
+    then "finds the way to each part as the one before it did, and answers for what moved, as that does again" {
+        same(
+            shown(built("whole", [[40, 0], [40, 1], [41, 2], [41, 3], [40, 4]])),
+            [
+                "3900: 0 left in doubt",
+                "3905: 0 left in doubt",
+                "4110: 0 left in doubt",
+                "4115: 6 left in doubt",
+                "3920: 0 left in doubt",
+            ].join("\n"),
+        )
+    }
+    then "and of a large one, for no more than twice the looks of an edit before it" {
+        let all = built("whole", [[2000, 0], [2000, 1], [2001, 2], [2001, 3], [2000, 4]])
+        same(
+            "${shown(all)}\n${all[3].looks < 2 * all[1].looks}",
+            [
+                "9995000: 0 left in doubt",
+                "9995005: 0 left in doubt",
+                "10005010: 0 left in doubt",
+                "10005015: 6 left in doubt",
+                "9995020: 6 left in doubt",
+                "true",
+            ].join("\n"),
+        )
+    }
+    then "and where all rests on the last of many links, for no more than three looks a link" {
+        let all = built("end", [[0, 0], [0, 1], [1, 2], [1, 3], [1, 4]])
+        same(
+            "${shown(all)}\n${all.all(it.looks < 3 * LINKS)}",
+            [
+                "0: 0 left in doubt",
+                "0: 0 left in doubt",
+                "1: 0 left in doubt",
+                "1: 0 left in doubt",
+                "1: 0 left in doubt",
+                "true",
+            ].join("\n"),
+        )
+    }
+}
