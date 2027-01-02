@@ -287,10 +287,10 @@ spec "types — extern fns" {
 spec "types — an import hides a sibling" {
     then "a name a file imports from another package is unknown there, whatever a file beside it declares" {
         let surfaces = {
-            "src/a.av": read_file("fn sql(n: int) -> int { n }").surface(),
-            "src/b.av": read_file("use @std.sqlite.{sql}\nfn g() -> string { sql(\"x\") }").surface(),
+            "a.av": read_file("fn sql(n: int) -> int { n }").surface(),
+            "b.av": read_file("use @std.sqlite.{sql}\nfn g() -> string { sql(\"x\") }").surface(),
         }
-        let seen = seen_in("src/b.av", surfaces, (_i) -> [])
+        let seen = seen_in("b.av", surfaces, (_i) -> [])
         same(
             "${mistyped_in("use @std.sqlite.{sql}\nfn g() -> string { sql(\"x\") }", seen).length}",
             "0",
@@ -341,9 +341,9 @@ spec "types — what another package exports" {
         let dep = read_file("export alias H = fn(int) -> bool\nalias K = fn(string) -> int")
             .surface()
         let text = "use @std.dep.{H, K}\nfn f(q: H, k: K) -> bool { q(1) }"
-        let surfaces = {"src/b.av": read_file(text).surface()}
+        let surfaces = {"b.av": read_file(text).surface()}
         let seen = seen_in(
-            "src/b.av",
+            "b.av",
             surfaces,
             (i) -> if i.package == "@std.dep" { [dep] } else { [] },
         )
@@ -359,8 +359,8 @@ spec "types — a name taken by another" {
         let dep = read_file("export type A = { n: int }\nexport fn mk() -> A { A { n: 1 } }")
             .surface()
         let text = "use @std.dep.{A as B, mk as make}\nfn f() -> B { make() }\nfn g() {\n    let n: int = make()\n}"
-        let surfaces = {"src/b.av": read_file(text).surface()}
-        let seen = seen_in("src/b.av", surfaces, (_i) -> [dep])
+        let surfaces = {"b.av": read_file(text).surface()}
+        let seen = seen_in("b.av", surfaces, (_i) -> [dep])
         same(mistyped_in(text, seen).map(it.voice.said).join("; "), "expected `int`, found `A`")
     }
 }
@@ -370,9 +370,9 @@ spec "types — a dependency's own renames" {
         let dep = read_file("use @std.msg.{Request as Sent}\nexport fn send(r: Sent) -> int { 1 }")
             .surface()
         let text = "use @std.dep.{send}\nuse @std.msg.{Request}\nfn g(q: Request) {\n    let n: int = send(q)\n}"
-        let surfaces = {"src/b.av": read_file(text).surface()}
+        let surfaces = {"b.av": read_file(text).surface()}
         let seen = seen_in(
-            "src/b.av",
+            "b.av",
             surfaces,
             (i) -> if i.package == "@std.dep" { [dep] } else { [] },
         )
@@ -478,7 +478,7 @@ spec "types — `it` and `?.` calls" {
     }
 }
 
-/// What the file at `path` sees among `surfaces`, a package's files below `src`, each module of another package
+/// What the file at `path` sees among `surfaces`, a package's files, each module of another package
 /// `elsewhere` answers.
 fn seen_in(
     path: string,
@@ -494,7 +494,7 @@ fn seen_in(
         files.map(surface),
     )
     let reading = AvraReading {
-        own: (path: List<string>) -> module_sources(path, files, "src"),
+        own: (path: List<string>) -> module_sources(path, files, ""),
         package: own_package,
         surface: surface,
         module: elsewhere,
@@ -507,7 +507,7 @@ fn seen_in(
             AvraGatheredType { laid: here.laid.get(h), members: here.membership(h) }
         },
         opens: (_file: AvraSourceFile, i: AvraImport) -> i.package == null,
-        offered: (i: AvraImport, _opens: bool) -> if i.package == null { module_sources(i.path, files, "src").map(surface) } else { elsewhere(i) }
+        offered: (i: AvraImport, _opens: bool) -> if i.package == null { module_sources(i.path, files, "").map(surface) } else { elsewhere(i) }
             .map(
                 (s) -> narrowed(
                     s,
@@ -650,14 +650,14 @@ spec "types — a type a torn file has an impl of" {
 spec "types — an import its module cannot answer" {
     then "a name imported from a module whose heads do not parse is unknown, never a sibling's type of that name" {
         let surfaces = {
-            "src/a.av": read_file("type Note = { args: List<int> }").surface(),
-            "src/b.av": read_file(
+            "a.av": read_file("type Note = { args: List<int> }").surface(),
+            "b.av": read_file(
                 "use @std.meta.{Note as MetaNote}\nfn f(x: MetaNote) {\n    let a: List<string> = x.args\n}",
             ).surface(),
         }
         let broken = AvraSurface { faces: [], torn: true }
         same(
-            "${mistyped_in("use @std.meta.{Note as MetaNote}\nfn f(x: MetaNote) {\n    let a: List<string> = x.args\n}", seen_in("src/b.av", surfaces, (_i) -> [broken])).length}",
+            "${mistyped_in("use @std.meta.{Note as MetaNote}\nfn f(x: MetaNote) {\n    let a: List<string> = x.args\n}", seen_in("b.av", surfaces, (_i) -> [broken])).length}",
             "0",
         )
     }
@@ -781,18 +781,13 @@ spec "types — an imported name its module cannot answer" {
     }
 }
 
-/// The packages `packages` listed in the engine here — each package's files below its `src`, by path — beside the
-/// prelude: every property, and its files `prelude` (by path under its root) — its `src/prelude.av` and its verbs.
+/// The packages `packages` listed in the engine here — each package's files, by path — beside the
+/// prelude: every property, and its files `prelude` (by path under its root) — its `prelude.av` and its verbs.
 fn listed_among(packages: Map<string, Map<string, string>>, prelude: Map<string, string>) {
-    prelude_listed(
-        prelude.get("src/prelude.av") ?? "",
-        prelude.filter(it.key.starts_with("verbs/")),
-    )
+    prelude_listed(prelude.get("prelude.av") ?? "", prelude.filter(it.key.starts_with("verbs/")))
     for k, files in packages {
-        for rel, text in files { ctx.engine.buffered(EnginePlace.Package(k).at("src/${rel}"), text) }
-        AvraPackage { name: k }.list(
-            AvraSources { root: "src", paths: files.keys().map("src/${it}") },
-        )
+        for rel, text in files { ctx.engine.buffered(EnginePlace.Package(k).at(rel), text) }
+        AvraPackage { name: k }.list(AvraSources { root: "", paths: files.keys() })
     }
 }
 
@@ -807,9 +802,9 @@ fn said_among(
     ctx engine = Engine.opened(memory_store(), definitions())
     listed_among(packages, prelude)
     let found = causes_first(
-        AvraPackage { name: p }.mistyped(source_at("src/${rel}")),
+        AvraPackage { name: p }.mistyped(source_at(rel)),
         (s) -> s.voice,
-        (_s) -> AvraPackageFile { package: p, file: source_at("src/${rel}") },
+        (_s) -> AvraPackageFile { package: p, file: source_at(rel) },
     )
         .map((s: AvraSaid) -> "${source.substring(s.span.from, s.span.to)}: ${s.voice.said}")
         .join(" / ")
@@ -835,7 +830,7 @@ spec "types — a head is a value" {
         ctx engine = Engine.opened(memory_store(), definitions())
         listed_among(packages, {})
         let app = AvraPackage { name: "@app" }
-        let main = source_at("src/main.av")
+        let main = source_at("main.av")
         let at = app.definitions(main).flat_map((d) -> app.typed_items(main, d.texts).at)
         same(
             "${at.any(it.spelled().contains("@"))} ${at.map(it.spelled((h) -> h.placed())).filter(it.contains("@")).grouped_by(it).keys().join(" ")}",
@@ -901,7 +896,7 @@ spec "types — two packages declare one name" {
 spec "types — the prelude's type beside a file's own of its name" {
     then "a type a verb answers is the prelude's, never the file's own of that name" {
         let prelude = {
-            "src/prelude.av": "export type Entry<K, V> = { key: K, value: V }",
+            "prelude.av": "export type Entry<K, V> = { key: K, value: V }",
             "verbs/Map.av": "fn entries<K, V>(m: Map<K, V>) -> List<Entry<K, V>> {}",
         }
         let packages = {
@@ -1978,7 +1973,7 @@ spec "types — a parameter name several fns bound by one trait" {
         same(
             units_built(
                 [
-                    "src/main.av",
+                    "main.av",
                     "trait X {\n    fn x() -> int\n}\ntype T = { n: int }\nimpl T {\n    static fn a<R: X>(r: R) { let n: string = r.x() }\n}\ntrait Y {\n    fn b<R: X>(r: R) { let n: string = r.x() }\n}\ncomponent c {\n    fn d<R: X>(r: R) { let n: string = r.x() }\n}",
                 ],
             ),
@@ -2013,13 +2008,13 @@ spec "types — a type parameter is its binder's" {
         same(
             units_built(
                 [
-                    "src/main.av",
+                    "main.av",
                     "${traits}type Y = { w: int }\nimpl Y {\n    fn m<T>(x: T) { let n: string = x.a() }\n    fn n<T: A>(x: T) -> int { x.a() }\n}",
                 ],
             ),
             units_built(
                 [
-                    "src/main.av",
+                    "main.av",
                     "${traits}fn m<T>(x: T) { let n: string = x.a() }\nfn n<T: A>(x: T) -> int { x.a() }",
                 ],
             ),
@@ -2031,7 +2026,7 @@ spec "types — a type parameter is its binder's" {
         same(
             units_built(
                 [
-                    "src/main.av",
+                    "main.av",
                     "trait A {\n    fn a() -> int\n}\ntrait B {\n    fn b() -> int\n}\ntype M<T: A, U: B> = { t: T, u: U }\nimpl M<P, Q> {\n    fn f() {\n        let x: string = self.t.a()\n        let y: string = self.u.b()\n    }\n}",
                 ],
             ),
@@ -2044,11 +2039,11 @@ spec "types — a type parameter is its binder's" {
         same(
             units_built(
                 [
-                    "src/traits.av",
+                    "traits.av",
                     "export trait A {\n    fn a() -> int\n}\nexport trait B {\n    fn b() -> int\n}",
-                    "src/one.av",
+                    "one.av",
                     "type M<T: A> = { v: T }\nimpl M<U> {\n    fn f() { let x: string = self.v.a() }\n}",
-                    "src/main.av",
+                    "main.av",
                     "type M<T: B> = { v: T }\nimpl M<U> {\n    fn g() { let y: string = self.v.b() }\n}",
                 ],
             ),

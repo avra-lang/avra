@@ -12,6 +12,7 @@ use generators.{
     ended_first,
     generator_told,
     runner,
+    stands_alone,
     tool_dir,
     tool_env,
     tool_name,
@@ -34,9 +35,9 @@ use @std.engine.engine.{TRACE_OFF, TRACE_SWITCH}
 use @std.engine.print.{own_print}
 use @std.engine.ran.{image_code}
 use @std.errors.{Loc}
-use @std.io.{make_dirs, opened_for_append, read_text}
+use @std.io.{exists, link_kind, list_dir, make_dirs, opened_for_append, read_text}
 use @std.meta.{Diagnostic, Unwoven, Woven, refusals_written, refuse, refuse_as_at, unwoven_telling}
-use @std.process.{Exit, Outcome, Output, ProcessError}
+use @std.process.{Exit, Outcome, Output, ProcessError, cmd, tool_at}
 use @std.test.{all_of, case_dir, same, write_file, must}
 use std_root.{STD_ROOT}
 
@@ -115,7 +116,7 @@ spec "generators — a tool's environment" {
         let one = dir("app", [const_ask("A")])
         let two = dir("app", [const_ask("A"), const_ask("B")])
         let other = dir("beside", [const_ask("A")])
-        let tested = dir("app", [const_ask("A", "src/tests/a.av")])
+        let tested = dir("app", [const_ask("A", "tests/a.av")])
         same(
             "${one.starts_with("/p/.avra-cache/tool/tool-")} ${one == two} ${one == other} ${one == tested} ${other == tested}",
             "true true false false false",
@@ -168,6 +169,30 @@ spec "generators — a tool's environment" {
         let free = other.locked() catch false
         must(other.closed())
         same("${held} ${free}", "false true")
+    }
+    then "emptying a tool's directory removes each link in it and nothing a link points to, where the directory is one too" {
+        let far = "${case_dir()}/far"
+        let held = ["kept.av", "src/main.av", "main.av", "avra.toml"]
+        for p in held { write_file("${far}/${p}", "far") }
+        let linked = (from: string, to: string) -> { let _ = must(cmd(tool_at("ln", "/bin/ln"), ["-s", from, to]).run()) }
+        let whole = () -> held.all((p) -> (read_text("${far}/${p}") catch "") == "far")
+        let itself = "${case_dir()}/itself"
+        linked(far, itself)
+        let turn = must(turn_at(itself))
+        let alone = stands_alone(itself)
+        turn.ended()
+        let apart = link_kind(itself) is .Ok(.Dir) && !exists("${far}/turn")
+        let inside = "${case_dir()}/inside"
+        must(make_dirs(inside))
+        linked("${far}/src", "${inside}/src")
+        linked("${far}/kept.av", "${inside}/kept.av")
+        linked("${far}/main.av", "${inside}/main.av")
+        linked("${far}/avra.toml", "${inside}/avra.toml")
+        write_file("${inside}/build/tool", "built")
+        write_file("${inside}/other/b.av", "another's")
+        let emptied = stands_alone(inside)
+        let left = must(list_dir(inside)).join(" ")
+        same("${alone} ${apart} ${emptied} ${left} ${whole()}", "true true true build true")
     }
     then "what its answers rest on is told by code, never by the compiler's bytes" { same("${answering("the print").contains("the print")}", "false") }
 }
@@ -247,7 +272,7 @@ fn ask_of(name: string) -> AvraGeneratorAsk {
 }
 
 /// An ask that reads the const `name` of the file `path`.
-fn const_ask(name: string, path: string = "src/a.av") -> AvraGeneratorAsk {
+fn const_ask(name: string, path: string = "a.av") -> AvraGeneratorAsk {
     AvraGeneratorAsk {
         package: "app",
         name: name,

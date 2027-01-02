@@ -1,4 +1,4 @@
-// A package placed is listed by asking: its sources are the `.av` files below `src`, at any depth, read off the
+// A package placed is listed by asking: its sources are the `.av` files where it lies, at any depth, read off the
 // directory listings where it lies; an edit inside a file leaves its listing, and what is built on it, standing.
 use @std.engine.engine.{Engine, engine}
 use @std.engine.files.{EnginePlace}
@@ -9,35 +9,35 @@ use @std.test.{case_files, must, same, write_file}
 use package.{AvraPart}
 
 /// The package `p` laid out in a directory of the case's own and placed in `e`: two modules, a file that is no source,
-/// and a source outside `src`.
+/// and a source its own `vendor` holds.
 fn placed(e: Engine) {
     e.place(
         "p",
         case_files(
             {
-                "src/b.av": "export fn f() {}",
-                "src/a.av": "use b.{f}\nfn g() { 1 }",
-                "src/inner/c.av": "fn h() {}",
-                "src/notes.md": "",
-                "tools/t.av": "",
+                "b.av": "export fn f() {}",
+                "a.av": "use b.{f}\nfn g() { 1 }",
+                "inner/c.av": "fn h() {}",
+                "notes.md": "",
+                "vendor/t.av": "",
             },
         ),
     )
 }
 
 spec "package — listed by asking" {
-    then "a package placed and never listed holds the sources below `src`, in byte order" {
+    then "a package placed and never listed holds its sources, in byte order" {
         ctx engine = Engine.opened(memory_store(), definitions())
         placed(ctx.engine)
         let s = P.listing(AvraPart.Package)
-        same("${s.root}: ${s.paths.join(" ")}", "src: src/a.av src/b.av src/inner/c.av")
+        same("${s.root}: ${s.paths.join(" ")}", ": a.av b.av inner/c.av")
     }
     then "an edit inside a file asks neither the listing nor the modules again" {
         ctx engine = Engine.opened(memory_store(), definitions())
         placed(ctx.engine)
         let _first = P.modules_at(AvraPart.Package, "")
         let before = ctx.engine.worked().length
-        ctx.engine.buffered(EnginePlace.Package("p").at("src/a.av"), "use b.{f}\nfn g() { 2 }")
+        ctx.engine.buffered(EnginePlace.Package("p").at("a.av"), "use b.{f}\nfn g() { 2 }")
         let _again = P.modules_at(AvraPart.Package, "")
         let asked = [q for w in ctx.engine.worked().drop(before) for q in [w.split(".").last()!] if q == "sources" || q == "modules"]
         same(if asked.is_empty() { "none" } else { asked.join(", ") }, "none")
@@ -45,8 +45,8 @@ spec "package — listed by asking" {
     then "a listing given stands over the disk's" {
         ctx engine = Engine.opened(memory_store(), definitions())
         placed(ctx.engine)
-        P.list(P.listing(AvraPart.Package) with { paths: ["src/b.av"] })
-        same(P.listing(AvraPart.Package).paths.join(" "), "src/b.av")
+        P.list(P.listing(AvraPart.Package) with { paths: ["b.av"] })
+        same(P.listing(AvraPart.Package).paths.join(" "), "b.av")
     }
 }
 
@@ -55,10 +55,10 @@ fn program_laid() -> string {
     case_files(
         {
             "avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n",
-            "src/main.av": "use a.{f}\nuse inner.c.{h}\n\nlet _ = f() + h()\n",
-            "src/a.av": "export fn f() -> int { 1 }\n",
-            "src/inner/c.av": "export fn h() -> int { 2 }\n",
-            "src/tests/a_spec.av": "use a.{f}\n\nlet _ = f()\n",
+            "main.av": "use a.{f}\nuse inner.c.{h}\n\nlet _ = f() + h()\n",
+            "a.av": "export fn f() -> int { 1 }\n",
+            "inner/c.av": "export fn h() -> int { 2 }\n",
+            "tests/a_spec.av": "use a.{f}\n\nlet _ = f()\n",
         },
     )
 }
@@ -71,7 +71,7 @@ type ListedRun = { built: bool, worked: int, of_tests: List<string>, tests: List
 fn built_then_checked(store: EngineMemoryStore, root: string) -> ListedRun {
     ctx engine = Engine.opened(store, definitions())
     ctx.engine.place("p", root)
-    let built = P.program("src/main.av").refused.is_empty()
+    let built = P.program("main.av").refused.is_empty()
     let worked = ctx.engine.worked().length
     let of_tests = asked_of_tests(ctx.engine)
     ListedRun {
@@ -104,10 +104,7 @@ fn checked_after(path: string, text: string?) -> string {
 spec "package — its library listed apart from its tests" {
     then "a build asks nothing of a directory of tests, and a check lists each" {
         let r = built_then_checked(memory_store(), program_laid())
-        same(
-            "${r.built} [${r.of_tests.join(" ")}] ${r.tests.join(" ")}",
-            "true [] src/tests/a_spec.av",
-        )
+        same("${r.built} [${r.of_tests.join(" ")}] ${r.tests.join(" ")}", "true [] tests/a_spec.av")
     }
     then "what is asked of a directory of tests is told by what it is asked of" {
         ctx engine = Engine.opened(memory_store(), definitions())
@@ -117,18 +114,18 @@ spec "package — its library listed apart from its tests" {
     }
     then "a test come beside others moves a check and no build" {
         same(
-            checked_after("src/tests/b_spec.av", "use a.{gone}\n"),
-            "built +0 [] src/tests/a_spec.av src/tests/b_spec.av [`a` has no `gone`]",
+            checked_after("tests/b_spec.av", "use a.{gone}\n"),
+            "built +0 [] tests/a_spec.av tests/b_spec.av [`a` has no `gone`]",
         )
     }
     then "a directory of tests made where none was moves a check, and of a build its listing alone" {
         same(
-            checked_after("src/inner/tests/c_spec.av", "use a.{gone}\n"),
-            "built +1 [] src/inner/tests/c_spec.av src/tests/a_spec.av [`a` has no `gone`]",
+            checked_after("inner/tests/c_spec.av", "use a.{gone}\n"),
+            "built +1 [] inner/tests/c_spec.av tests/a_spec.av [`a` has no `gone`]",
         )
     }
     then "a test gone moves a check and no build" {
-        same(checked_after("src/tests/a_spec.av", null), "built +0 []  []")
+        same(checked_after("tests/a_spec.av", null), "built +0 []  []")
     }
 }
 
@@ -146,19 +143,19 @@ fn test_refused(path: string, files: Map<string, string>) -> string {
 /// The program laid, a test of it that names no spec, and `files` beside them.
 fn laid_beside(files: Map<string, string>) -> string {
     let root = program_laid()
-    write_file("${root}/src/tests/a.av", "use a.{f}\n\nlet _ = f()\n")
+    write_file("${root}/tests/a.av", "use a.{f}\n\nlet _ = f()\n")
     for path, text in files { write_file("${root}/${path}", text) }
     root
 }
 
-/// Each question a build of `src/tests/a.av` works out that is asked of a test it does not reach, in another directory.
+/// Each question a build of `tests/a.av` works out that is asked of a test it does not reach, in another directory.
 fn asked_afar() -> string {
     ctx engine = Engine.opened(memory_store(), definitions())
     ctx.engine.place(
         "p",
-        laid_beside({"src/inner/tests/far.av": "fn far() -> int { 3 }\n\nlet _ = far()\n"}),
+        laid_beside({"inner/tests/far.av": "fn far() -> int { 3 }\n\nlet _ = far()\n"}),
     )
-    let stands = P.program_refused("src/tests/a.av", null).is_empty()
+    let stands = P.program_refused("tests/a.av", null).is_empty()
     let asked = [q.question.query for q in ctx.engine.done.get() if q.question.arguments.text_lossy().contains("tests/far")]
     "${if stands { "stands" } else { "refused" }} [${asked.distinct().join(" ")}]"
 }
@@ -168,8 +165,8 @@ const TWICE: string = "fn g() -> int { 1 }\nfn g() -> int { 2 }\n\nlet _ = g()\n
 
 /// Whether a test of the text `text` is refused where it is built alone, and where its package is checked.
 fn own_and_checked(text: string) -> string {
-    let files = {"src/tests/b.av": text}
-    let own = test_refused("src/tests/b.av", files) == "stands"
+    let files = {"tests/b.av": text}
+    let own = test_refused("tests/b.av", files) == "stands"
     ctx engine = Engine.opened(memory_store(), definitions())
     ctx.engine.place("p", laid_beside(files))
     [own, P.refused().is_empty()].map((s) -> if s { "stands" } else { "refused" }).join(" ")
@@ -178,32 +175,32 @@ fn own_and_checked(text: string) -> string {
 spec "package — a test built alone" {
     then "nothing is asked of a test it does not reach" { same(asked_afar(), "stands []") }
     then "one that does not read stops no other, in its directory or another" {
-        let torn = {"src/tests/b.av": TORN, "src/inner/tests/c.av": TORN}
-        same(test_refused("src/tests/a.av", torn), "stands")
+        let torn = {"tests/b.av": TORN, "inner/tests/c.av": TORN}
+        same(test_refused("tests/a.av", torn), "stands")
     }
     then "one that does not read is refused by its own build, and by a check" { same(own_and_checked(TORN), "refused refused") }
     then "one that reads a name only a file beside it that does not read may declare hears of that file" {
         let said = test_refused(
-            "src/tests/c.av",
-            {"src/tests/b.av": TORN, "src/tests/c.av": "let _ = half()\n"},
+            "tests/c.av",
+            {"tests/b.av": TORN, "tests/c.av": "let _ = half()\n"},
         )
         same(if said.contains("tests/b.av") { "of it" } else { said }, "of it")
     }
     then "a law one breaks is told by its own build and a check, and by none beside it" {
         same(
-            "${test_refused("src/tests/a.av", {"src/tests/b.av": TWICE})} ${own_and_checked(TWICE)}",
+            "${test_refused("tests/a.av", {"tests/b.av": TWICE})} ${own_and_checked(TWICE)}",
             "stands refused refused",
         )
     }
     then "a member it gives a type of the library is found by it, and by none that does not reach it" {
         let files = {
-            "src/box.av": "export type Box = { n: int }\n",
-            "src/tests/support/boxes.av": "use box.{Box}\n\nexport impl Box {\n    fn twice() -> int { self.n * 2 }\n}\n",
-            "src/tests/d.av": "use box.{Box}\nuse tests.support.boxes.{Box as Boxes}\n\nlet _ = Box { n: 2 }.twice()\n",
-            "src/tests/deep/e.av": "use box.{Box}\n\nlet _ = Box { n: 2 }.twice()\n",
+            "box.av": "export type Box = { n: int }\n",
+            "tests/support/boxes.av": "use box.{Box}\n\nexport impl Box {\n    fn twice() -> int { self.n * 2 }\n}\n",
+            "tests/d.av": "use box.{Box}\nuse tests.support.boxes.{Box as Boxes}\n\nlet _ = Box { n: 2 }.twice()\n",
+            "tests/deep/e.av": "use box.{Box}\n\nlet _ = Box { n: 2 }.twice()\n",
         }
         same(
-            "${test_refused("src/tests/d.av", files)} ${test_refused("src/tests/deep/e.av", files) != "stands"}",
+            "${test_refused("tests/d.av", files)} ${test_refused("tests/deep/e.av", files) != "stands"}",
             "stands true",
         )
     }

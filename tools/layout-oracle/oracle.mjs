@@ -465,9 +465,9 @@ ${runs}
 }
 
 function solved(cases, work, slacks = []) {
-  fs.mkdirSync(path.join(work, "src"), { recursive: true });
+  fs.mkdirSync(work, { recursive: true });
   fs.writeFileSync(path.join(work, "avra.toml"), `[package]\nname = "layout-oracle"\nversion = "0.0.1"\n`);
-  fs.writeFileSync(path.join(work, "src/main.av"), program(cases, slacks));
+  fs.writeFileSync(path.join(work, "main.av"), program(cases, slacks));
   const avra = process.env.AVRA ?? path.join(tree, "packages/avra3/build/avra3");
   // BUILT, then run natively: the evaluator walks 300 trees in two minutes where the program,
   // compiled, answers them in seconds (the two engines agree on every program the tree tests).

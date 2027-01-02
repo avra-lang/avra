@@ -57,9 +57,9 @@ held() {
     sed 's/^/        /' /tmp/said | cut -c1-230
 }
 
-mkdir -p /tmp/hi/src /tmp/slow
+mkdir -p /tmp/hi /tmp/slow
 printf '[package]\nname = "hi"\nversion = "0.0.1"\n' >/tmp/hi/avra.toml
-echo 'println("hi")' >/tmp/hi/src/main.av
+echo 'println("hi")' >/tmp/hi/main.av
 printf '#!/bin/sh\nexec %s --limit-rate 20M "$@"\n' "$(command -v curl)" >/tmp/slow/curl
 chmod 755 /tmp/slow/curl
 serve

@@ -159,7 +159,7 @@ The compiler builds itself: `./conjure` makes `build/avra3` from the committed s
 
 The layout is convention the compiler reads: a package is a
 directory with an `avra.toml`, its modules are the `.av` files and
-directories under `src/`, and `use @scope.name.…` reaches a path
+directories beside it, and `use @scope.name.…` reaches a path
 dependency's modules. `packages/std-cli/` is `@std/cli`, the
 command-line library the compiler's own front end parses through. Build
 byproducts (`*.av.ll`, a binary beside its source, `build/`) are

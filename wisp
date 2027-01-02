@@ -25,6 +25,8 @@ package=packages/wisp
 # holds, said on stderr: no published or cached binary was built from them, and wisp is built again rather
 # than served from an older source.
 key() {
+    [ -n "$(find "$package" -type d \( -name tests -o -name build \) -prune -o -name '*.av' -print 2>/dev/null | head -n 1)" ] ||
+        { echo "wisp: No source found under $package" >&2; exit 2; }
     if git rev-parse --git-dir >/dev/null 2>&1; then
         set -- "$package" ":(exclude,glob)$package/**/tests/**"
         files=$(git ls-files -s -- "$@")
@@ -40,7 +42,6 @@ key() {
         done | { echo "the working tree"; cat; } | git hash-object --stdin
     else
         files=$(find "$package" -type f -not -path '*/tests/*' -not -path "$package/build/*" | sort)
-        [ -n "$files" ] || { echo "wisp: no $package here" >&2; exit 1; }
         for f in $files; do printf '%s ' "$f"; cksum < "$f"; done | cksum | tr -d ' '
     fi
 }

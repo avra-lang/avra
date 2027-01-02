@@ -24,7 +24,8 @@
 # compiler (the launcher adds wisp2); the compiler's own set starts at avra3.
 #
 # THE WALK READS THE WORKING TREE, inside or outside git: a draft under packages/ is in the compiler's source set as
-# the build compiles it. filter-git only filters a git ls-files input.
+# the build compiles it. filter-git only filters a git ls-files input. A package that stands there and holds no source is
+# refused, by status 2: no list, and so no key, is made of nothing.
 compiler_sources_left_out='(^|/)tests/|^(packages/[^/]+/|runtime/)?(kept|build)/'
 
 compiler_sources_left_in() { grep -Ev "$compiler_sources_left_out" || :; }
@@ -37,10 +38,13 @@ compiler_sources_files() { # <path, relative to the root> ...
 
 # The sources of each package, its tests left out: what its src holds where that holds code, else what the package does, but for what is
 # of a package inside it, its own build and vendor, and a name that begins with a dot or an underscore.
-compiler_sources_read_av() { # <package dir, relative to cwd> ...
+# Says what they `use` of @std, a line each; where a package holds no source it says so and ends by 2, for a key or a build of nothing is
+# an older one's.
+compiler_sources_used() { # <package dir, relative to cwd> ...
     LC_ALL=C perl -MFile::Find -e '
+        my %used;
         for my $package (@ARGV) {
-            my $held = 0;
+            my ($held, $read) = (0, 0);
             find({ wanted => sub { -d $_ ? $File::Find::prune = m{/(?:build|[.][^/]*)\z} : ($held ||= m{[.](?:av|c)\z}) }, no_chdir => 1 }, "$package/src") if -d "$package/src";
             my $root = $held ? "$package/src" : $package;
             find({ no_chdir => 1, wanted => sub {
@@ -50,10 +54,14 @@ compiler_sources_read_av() { # <package dir, relative to cwd> ...
                     return;
                 }
                 return unless $name =~ /^[^._].*[.]av\z/ && -f $at && open my $file, "<", $at;
-                print while <$file>;
-                print "\n";
+                $read = 1;
+                while (<$file>) { $used{$1} = 1 if /^\s*(?:export +)?use +\@std[.](\w+)/ }
             } }, $root);
-        }' "$@" || :
+            next if $read;
+            print STDERR "No source found under $package\n";
+            exit 2;
+        }
+        print "$_\n" for sort keys %used;' "$@"
 }
 
 # Whether a package stands at a directory: it has a manifest, or the sources of one.
@@ -67,7 +75,8 @@ compiler_sources_reached() { # <entry package ...>, from the root
         for _cs_d in $_cs_pending; do ! compiler_sources_stands "packages/$_cs_d" || _cs_dirs="$_cs_dirs packages/$_cs_d"; done
         _cs_pending=
         [ -n "$_cs_dirs" ] || break
-        for _cs_dep in $(compiler_sources_read_av $_cs_dirs | grep -hoE '^[[:space:]]*(export +)?use +@std\.[A-Za-z0-9_]+' | sed -E 's/^[[:space:]]*(export +)?use +@std\.//' | sort -u); do
+        _cs_used=$(compiler_sources_used $_cs_dirs) || return 2
+        for _cs_dep in $_cs_used; do
             case " $_cs_seen " in *" std-$_cs_dep "*) ;; *) _cs_pending="$_cs_pending std-$_cs_dep" ;; esac
         done
     done
@@ -78,13 +87,13 @@ compiler_sources_roots() { # <root> [entry package ...]
     _cs_root=$1; shift
     (
         cd "$_cs_root" || exit 1
-        for _cs_d in $(compiler_sources_reached avra3 std-prelude "$@"); do
-            ! compiler_sources_stands "$_cs_d" || printf '%s\n' "$_cs_d"
-        done
-        [ -d runtime ] && printf '%s\n' runtime
-        [ -f Makefile ] && printf '%s\n' Makefile
-        exit 0
-    ) | LC_ALL=C sort -u
+        _cs_all=$(compiler_sources_reached avra3 std-prelude "$@") || exit 2
+        {
+            for _cs_d in $_cs_all; do ! compiler_sources_stands "$_cs_d" || printf '%s\n' "$_cs_d"; done
+            [ ! -d runtime ] || printf '%s\n' runtime
+            [ ! -f Makefile ] || printf '%s\n' Makefile
+        } | LC_ALL=C sort -u
+    )
 }
 
 # Those of the lines on stdin whose path is in the set, in their order. A path under a root is by its ending, else where a literal of a
@@ -130,10 +139,11 @@ if [ "${0##*/}" = compiler-sources.sh ]; then
     _cs_tree=${1:-.}
     [ $# -eq 0 ] || shift
     if [ "$_cs_mode" = reached ]; then
-        cd "$_cs_tree" && compiler_sources_reached "$@" | LC_ALL=C sort -u
+        _cs_all=$(cd "$_cs_tree" && compiler_sources_reached "$@") || exit
+        printf '%s\n' "$_cs_all" | LC_ALL=C sort -u
         exit
     fi
-    _cs_roots=$(compiler_sources_roots "$_cs_tree" "$@") || exit 1
+    _cs_roots=$(compiler_sources_roots "$_cs_tree" "$@") || exit
     case $_cs_mode in
         roots) [ -z "$_cs_roots" ] || printf '%s\n' "$_cs_roots" ;;
         filter) compiler_sources_kept '^' ;;

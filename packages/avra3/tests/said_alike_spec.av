@@ -1,0 +1,58 @@
+// A first check and a first build say the same of a program, in the same order, by one core and by four: one with mistakes in many
+// files, each its own store, judged by the compiler this test was made by.
+use tested.{standing}
+use @std.process.{cmd, inherited, tool}
+use @std.test.{case_dir, same, write_file}
+use std_root.{STD_ROOT}
+
+/// How many files the program has beside its entry.
+const FILES: int = 9
+
+/// The `i`th file, whose every third takes a text for a number, and whose every fourth reads a name nothing declares.
+fn file_text(i: int) -> string {
+    let told = if i % 3 == 0 { "\"x\"" } else { if i % 4 == 0 { "nowhere" } else { "n + ${i}" } }
+    "type Kept${i} = { n: int, s: string }\n\nfn kept${i}(n: int) -> Kept${i} { Kept${i} { n: n, s: \"\${n}\" } }\n\nexport fn told${i}(n: int) -> int { ${told} }\n\nexport fn all${i}(ns: List<int>) -> string { ns.map(kept${i}).map(it.s).join(\" \") }\n"
+}
+
+/// The entry, which reads every file.
+fn main_text() -> string {
+    let uses = ["use f${i}.{all${i}, told${i}}\n" for i in 0..FILES].join("")
+    let reads = ["println(\"\${told${i}(1)} \${all${i}([1, 2])}\")\n" for i in 0..FILES].join("")
+    "${uses}\n${reads}"
+}
+
+/// What `verb` says of the program, over a store of nothing, by `cores` cores.
+fn said(verb: string, cores: int) -> string {
+    let at = standing()
+    let dir = "${case_dir()}/${verb} ${cores}/p"
+    write_file("${dir}/avra.toml", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n")
+    for i in 0..FILES { write_file("${dir}/src/f${i}.av", file_text(i)) }
+    write_file("${dir}/src/main.av", main_text())
+    let t = tool(at.compiler) catch e -> { return e.describe().message }
+    let env = inherited()
+        .with_var(STD_ROOT, at.std)
+        .with_var("AVRA_JOBS", "")
+        .with_var("AVRA_MACHINE_STORE_DIR", "${case_dir()}/${verb} ${cores}/store")
+        .with_var("AVRA_WORK_AHEAD_CORES", "${cores}")
+    let o = (cmd(t, [verb, dir]) with { env: env }).outcome() catch e -> { return e.describe().message }
+    // how long it took is a run's own
+    "${o.out.stderr}${o.out.stdout}"
+        .replace(dir, "p")
+        .split("\n")
+        .filter((l) -> !l.contains(" ms"))
+        .join("\n")
+}
+
+/// How many refusals `text` tells.
+fn refusals(text: string) -> int { text.split("error[").length - 1 }
+
+spec "what a first run says of a program" {
+    then "a check, by one core and by four" {
+        let one = said("check", 1)
+        same("${refusals(one)}\n${said("check", 4)}", "5\n${one}")
+    }
+    then "a build, by one core and by four" {
+        let one = said("build", 1)
+        same("${refusals(one) > 0}\n${said("build", 4)}", "true\n${one}")
+    }
+}

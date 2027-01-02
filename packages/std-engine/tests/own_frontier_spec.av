@@ -93,6 +93,29 @@ fn in_dir(case: string, body: fn(EnginePath) -> string) -> string {
     body(EnginePath("${case_dir()}/${case}"))
 }
 
+/// Whether a run of the program at `root`, which worked for no time yet, spares cores for a list of `owed` questions as it begins, where
+/// every core is at work for the first `busy` looks at the machine; its work kept after.
+fn spares_begun(dir: EnginePath, root: string, owed: int, busy: int = 0) -> string {
+    let store = disk_store(dir)
+    ctx engine = Engine.opened(store, definitions())
+    ctx.engine.sharing.alone.set(false)
+    let looks = Cell.new(0)
+    ctx.engine.sharing.idle.set(
+        () -> {
+            looks.set(looks.get() + 1)
+            if looks.get() > busy { 64 } else { 0 }
+        },
+    )
+    ctx.engine.sharing.spent.set(() -> 0)
+    ctx.engine.sharing.since.set(0)
+    ctx.engine.resumed("w", root: root, program: "p")
+    let spares = ctx.engine.cores_spare(() -> owed) > 1
+    let _ = asked(plain("top"))
+    ctx.engine.kept_frontier("w", root: root, program: "p")
+    store.closed()
+    "${spares}"
+}
+
 /// All the store in `from` holds laid in the one in `into` too, a name of both left as it is.
 fn laid_into(from: EnginePath, into: EnginePath) {
     for d in HOLDING.filter((d) -> is_dir(joined_path(from.of, d))) {
@@ -180,6 +203,29 @@ spec "a compiler starts where it stopped" {
                 ].join(" | "),
             ),
             "none top mid | other top mid | own | own",
+        )
+    }
+    then "a program that never ran there spares cores for a long list from its start, though another place of it ran; not for a short one, nor once it ran" {
+        same(
+            in_dir(
+                "worth",
+                (d) -> [
+                    spares_begun(d, "/a", 64),
+                    spares_begun(d, "/a", 64),
+                    spares_begun(d, "/b", 63),
+                    spares_begun(d, "/c", 64),
+                ].join(" "),
+            ),
+            "true false false true",
+        )
+    }
+    then "what keeps every core at work for a moment leaves the first list shared all the same, and what keeps them longer does not" {
+        same(
+            in_dir(
+                "busy",
+                (d) -> [spares_begun(d, "/a", 64, 2), spares_begun(d, "/b", 64, 100)].join(" "),
+            ),
+            "true false",
         )
     }
     then "over two stores laid together, whichever named its own last" {

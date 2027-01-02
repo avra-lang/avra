@@ -36,7 +36,7 @@ ASKED=8312
 FIRST_PAGE_MOST=5000
 # how many ms the first check of a whole web app may take, where nothing was ever checked, and its first build, on $CORES_HELD cores or more; on
 # fewer both are only told
-FIRST_CHECK_MOST=2600 FIRST_CHECK_GOAL="goal 2,000, avra-35ol.214.10"
+FIRST_CHECK_MOST=2400 FIRST_CHECK_GOAL="goal 2,000, avra-35ol.214.10"
 FIRST_BUILD_MOST=5000
 CORES_HELD=4
 
@@ -190,9 +190,9 @@ again() {
 
 # A package `$1` whose program is the file `$2`.
 package() {
-    mkdir -p "/tmp/$1/src"
+    mkdir -p "/tmp/$1"
     printf '[package]\nname = "%s"\nversion = "0.0.1"\n\n[bin]\nname = "%s"\npath = "main.av"\n' "$1" "$1" >"/tmp/$1/avra.toml"
-    cp "$2" "/tmp/$1/src/main.av"
+    cp "$2" "/tmp/$1/main.av"
 }
 
 # The package `$1` built, the way `$3` where one is said, and run: it prints what the file `$2` holds, or this fails.
@@ -228,9 +228,9 @@ programs() {
 
 # A package whose program is a server, its page saying `$1`.
 site() {
-    mkdir -p /tmp/site/src
+    mkdir -p /tmp/site
     printf '[package]\nname = "site"\nversion = "0.0.1"\n' >/tmp/site/avra.toml
-    cat >/tmp/site/src/main.av <<END
+    cat >/tmp/site/main.av <<END
 use @std.http.http.{Response, header_pair, text}
 use @std.http.route.{get}
 use @std.http.server.{server}
@@ -284,7 +284,7 @@ dev() {
     began=$(ms)
     site two
     if page_holds "<h1>two</h1>"; then ok "a save shows after $(($(ms) - began)) ms"; else wrong "a save does not show"; fi
-    echo "fn broken( {" >>/tmp/site/src/main.av
+    echo "fn broken( {" >>/tmp/site/main.av
     if dev_says "did not build" && dev_says expected && page_holds "<h1>two</h1>"; then
         ok "a save that does not build is told, and the one before it serves on"
     else
@@ -441,9 +441,9 @@ over_libraries() {
     printf '\n[link]\nsearch = ["%s"]\nlibs = ["near"]\n' "$NEAR" >>/tmp/over/avra.toml
     prints over /tmp/over.expected
     prints over /tmp/over.expected link=whole
-    echo 'println("${near()} ${getpagesize() > 4095} ${nowhere_at_all()}")' | cat /tmp/over/src/main.av - >/tmp/nowhere.av
+    echo 'println("${near()} ${getpagesize() > 4095} ${nowhere_at_all()}")' | cat /tmp/over/main.av - >/tmp/nowhere.av
     sed -i '' -e '1s/^/extern fn nowhere_at_all() -> i32\n/' /tmp/nowhere.av
-    cp /tmp/nowhere.av /tmp/over/src/main.av
+    cp /tmp/nowhere.av /tmp/over/main.av
     for way in '' link=whole; do
         if ! "$AVRA" build /tmp/over $way >/tmp/said 2>&1 && grep -q nowhere_at_all /tmp/said; then ok "a name no library has is refused${way:+, $way}"; else
             wrong "a name no library has is not refused${way:+, $way}"
@@ -484,7 +484,7 @@ projects() {
     answers "a hole filled by no number" 404 /count/x
     answers "a route that is none" 404 /nowhere
     began=$(ms)
-    sed 's/Edit src.site.av to change this page/My shop/' /tmp/shop/src/site.av >/tmp/edited && cp /tmp/edited /tmp/shop/src/site.av
+    sed 's/Edit site.av to change this page/My shop/' /tmp/shop/site.av >/tmp/edited && cp /tmp/edited /tmp/shop/site.av
     if page_holds "<h1>My shop</h1>"; then ok "shop: the first edit shows after $(($(ms) - began)) ms"; else wrong "shop: the first edit does not show"; fi
     kill $serving
     wait $serving
@@ -514,8 +514,8 @@ each_command() {
 c_refused() {
     printf 'extern fn own_n() -> int\n\nprintln("${own_n()}")\n' >/tmp/with_c.av
     package with_c /tmp/with_c.av
-    mkdir -p /tmp/with_c/src/c
-    echo 'long own_n(void) { return 7; }' >/tmp/with_c/src/c/own.c
+    mkdir -p /tmp/with_c/c
+    echo 'long own_n(void) { return 7; }' >/tmp/with_c/c/own.c
     if ! "$AVRA" build /tmp/with_c >/tmp/said 2>&1 && grep -q "own\.c.* is C and no C compiler stands here" /tmp/said; then
         ok "C of a package's own is refused by name"
     else

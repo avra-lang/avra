@@ -23,13 +23,13 @@ use @std.process.at_once.{
     works_alone,
 }
 use @std.process.spent.{memory_live}
-use @std.time.{now_ns}
+use @std.time.{Clock, ms, now_ns, sleep}
 
 /// When what one process owes comes to be worth cores: whether it works everything out itself, how many cores stand idle, and the
 /// processor time it has spent, each played by a spec; what it had spent as it began, whether it was found worth them, how many
 /// questions it had worked out when the machine was last looked at (`shares_by_now`), the least a wave is to spare, and whether what
 /// a wave's cores made is being read back; and what a wave costs who hands it out, in microseconds, the least any did here, none
-/// till one did; and the turn this core has at a question (turn.av).
+/// till one did; the turn this core has at a question (turn.av); and whether its program never ran here (`resumed`).
 export type EngineSharing = {
     alone: Cell<bool>,
     idle: Cell<fn() -> int>,
@@ -41,6 +41,7 @@ export type EngineSharing = {
     reading_back: Cell<bool>,
     wave_cost: Cell<int?>,
     turn: Cell<EngineWorkTurn?>,
+    first: Cell<bool>,
 }
 
 /// Nothing owed yet.
@@ -56,6 +57,7 @@ export fn sharing_begun() -> EngineSharing {
         reading_back: Cell.new(false),
         wave_cost: Cell.new(null),
         turn: Cell.new(null),
+        first: Cell.new(false),
     }
 }
 
@@ -143,6 +145,15 @@ impl Engine {
         sharing.worth.get() && !self.asks_alone()
     }
 
+    /// Whether a list of `owed` questions is worth cores before this process worked long: one whose program never ran here owes all that is
+    /// its own, so it waits for no more than that the list is long. Then all else it owes is worth them too.
+    fn worth_first(owed: fn() -> int) -> bool {
+        let sharing = self.sharing
+        if !sharing.first.get() || self.asks_alone() || owed() < FIRST_LIST { return false }
+        sharing.worth.set(true)
+        true
+    }
+
     /// Whether a list is to be shared out now: `cores_spare` finds more than this process for it. ASKED AT EACH LIST, so a
     /// build begun alone keeps to itself once others came, and one begun beside others shares once they ended. Its answers are
     /// the same either way.
@@ -166,11 +177,13 @@ impl Engine {
     /// moment would hold one long wave to fewer cores till its end.
     /// THE ONE LOOK AT THE MACHINE: who hands a list out by what this answers looks no second time, for another answer a moment
     /// later would leave the list to the asking process.
-    fn cores_spare() -> int {
+    /// `owed` says how long the list is, asked only where that decides (`worth_first`).
+    fn cores_spare(owed: fn() -> int = () -> 0) -> int {
         let was = ran_aside()
         defer ran_again(was)
-        if !self.worth_cores() { return 1 }
-        let idle = self.idle()
+        let first = !self.worth_cores()
+        if first && !self.worth_first(() -> ran_noted(was, owed)) { return 1 }
+        let idle = if first { self.idle_looked() } else { self.idle() }
         if enough_idle(idle, cores_here()) { [cores_at_once(), idle + 1].min()! } else { 1 }
     }
 
@@ -178,6 +191,19 @@ impl Engine {
     fn idle() -> int {
         let asked = self.sharing.idle.get()
         asked()
+    }
+
+    /// How many cores stand idle as the first list is handed out. It is asked about once, and what runs beside for a moment would leave all
+    /// of it to one: so where too few stand idle the machine is looked at again, `FIRST_LOOKS` times in all.
+    fn idle_looked() -> int {
+        mut idle = self.idle()
+        mut looks = 1
+        while looks < FIRST_LOOKS && !enough_idle(idle, cores_here()) {
+            sleep(ms(FIRST_LOOK_MS), Clock.Host)
+            idle = self.idle()
+            looks = looks + 1
+        }
+        idle
     }
 
     /// Which of `items` are to be handed out, each asked for by `asked`: whoever asks chose the cores. Where so many are worth
@@ -350,6 +376,16 @@ const CORES_JOINED: string = "the cores' work folded in"
 /// How long one process works before what else is owed is worth cores: what most edits owe is less, and is done sooner than cores
 /// are begun; and a round handed out asks after every piece it goes to, most of which stand after an edit to a few files.
 export const WORTH_CORES: EngineCpuMicros = 3000000
+
+/// How long a list is before it is worth cores as a run begins: a program of one file has a few definitions, and pays more to begin a core
+/// than they all take.
+const FIRST_LIST: int = 64
+
+/// How many looks at the machine the first list is worth.
+const FIRST_LOOKS: int = 4
+
+/// How many ms lie between two of them.
+const FIRST_LOOK_MS: int = 5
 
 /// The least a wave is to spare, whatever beginning one cost here: a core works out more than the questions it takes, so the waves of a
 /// small edit that held under a third of a second of work took longer together than that work.

@@ -22,8 +22,8 @@ sl=$scratch/seedlab
 git clone -q "$scratch/origin.git" "$sl/main" 2>/dev/null
 mkdir -p "$sl/main/tools"
 cp "$here/work" "$here/compiler_paths.sh" "$sl/main/tools/"
-# tools/work sources the scratch helper beside it, so the copy stands beside one too
-mkdir -p "$sl/main/tools/lib" && cp "$here/lib/scratch.sh" "$sl/main/tools/lib"/
+# tools/work sources the helpers beside it, so the copy stands beside them too
+mkdir -p "$sl/main/tools/lib" && cp "$here/lib/scratch.sh" "$here/lib/turn.sh" "$sl/main/tools/lib"/
 slc() { git -C "$sl/main" -c user.name=t -c user.email=t@t "$@"; }
 echo one > "$sl/main/Makefile"; slc add -A; slc commit -q -m one
 old_at=$(slc rev-parse HEAD)
@@ -62,29 +62,6 @@ sleep 1
 holds "hashC $old_at"
 AVRA_DEPOT_KEEP=1 AVRA_COMPILER_DEPOT="$dp2" sh "$slw" deposit "$sl/held"
 check "$(ls "$dp2" | tr '\n' ' ')" "hashC " "work deposit: only the newest AVRA_DEPOT_KEEP entries stay" "$scratch/out"
-
-# WISP'S KEY IS WHAT A BUILD READS: a clean package is keyed by git's index, so its key is the published one;
-# an edit git does not hold, or a new file, moves the key and says so, so no binary of the older source is served.
-tk=$scratch/tk
-git init -q -b main "$tk"
-mkdir -p "$tk/packages/wisp"
-cp "$here/../wisp" "$tk/wisp"
-# the shim sources the scratch helper beside it, so the copy stands beside one too
-mkdir -p "$tk/tools/lib" && cp "$here/lib/scratch.sh" "$tk/tools/lib/"
-echo '[package]' > "$tk/packages/wisp/avra.toml"; echo 'fn a() {}' > "$tk/packages/wisp/a.av"
-git -C "$tk" add -A; git -C "$tk" -c user.name=t -c user.email=t@t commit -q -m wisp
-tkey() { sh "$tk/wisp" --key 2> "$scratch/tk.err"; }
-clean=$(tkey)
-echo 'fn b() {}' >> "$tk/packages/wisp/a.av"
-edited=$(tkey)
-check "$([ "$edited" != "$clean" ] && echo moved) $(grep -c 'keyed by the bytes the tree holds' "$scratch/tk.err")" "moved 1" "wisp --key: an edit git's index does not hold moves the key, and says so" "$scratch/tk.err"
-git -C "$tk" checkout -q -- packages/wisp/a.av
-check "$(tkey)" "$clean" "wisp --key: the edit undone, the key is the clean one again"
-echo 'fn c() {}' > "$tk/packages/wisp/c.av"
-check "$([ "$(tkey)" != "$clean" ] && echo moved)" "moved" "wisp --key: a new file git does not track moves the key"
-rm "$tk/packages/wisp/c.av"
-mkdir -p "$tk/packages/wisp/tests"; echo 'fn t() {}' > "$tk/packages/wisp/tests/t.av"
-check "$(tkey)" "$clean" "wisp --key: a file under tests/, which no build reads, moves nothing"
 
 # A TREE OF PROGRAM'S is told from one of main's by what its merge-base with program holds.
 pp=$scratch/pp

@@ -59,10 +59,10 @@ client_put() { # <folder> <key>
 
 # What it builds here before it is laid: programs that hold text and maps, that cut a call short, and that fail by a value.
 tried() { # <compiler>
-    mkdir -p "$scratch/p/src"
-    printf '[package]\nname = "tried"\nversion = "0.1.0"\n\n[bin]\npath = "src/main.av"\n' >"$scratch/p/avra.toml"
+    mkdir -p "$scratch/p"
+    printf '[package]\nname = "tried"\nversion = "0.1.0"\n\n[bin]\npath = "main.av"\n' >"$scratch/p/avra.toml"
     while IFS='|' read -r want text; do
-        printf '%b\n' "$text" >"$scratch/p/src/main.av"
+        printf '%b\n' "$text" >"$scratch/p/main.av"
         got=$(cd "$scratch/p" && AVRA_STD=$here/packages AVRA_MACHINE_STORE_DIR=$scratch/store AVRA_MEM_CEILING_MB=3000 "$1" run . 2>"$scratch/err")
         [ "$got" = "$want" ] || { said "a program it built says '$got' and not '$want': $(tail -n 1 "$scratch/err" | cut -c1-200)"; return 1; }
     done <<'PROGRAMS'
@@ -73,7 +73,10 @@ PROGRAMS
 }
 
 # The compiler's sources in the tree given, as one word.
-sources_in() (cd "$1" && git ls-files -s | sh tools/compiler-sources.sh filter-git . | git hash-object --stdin)
+sources_in() (
+    cd "$1" && listed=$(git ls-files -s | sh tools/compiler-sources.sh filter-git .) && [ -n "$listed" ] || exit 1
+    printf '%s\n' "$listed" | git hash-object --stdin
+)
 
 # `tools/wisp2-client.sh` by the words given, begun again while no runner takes it up, or the one that did has not the compiler yet, and no
 # later landing has another compiler made.

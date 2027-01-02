@@ -1,0 +1,108 @@
+// What an older compiler left in a project, met by this one: whoever updates Avra builds over it. The older one is the `avra3` of the
+// PATH, which a runner is given before this tree's is made; where there is none this fails and says so. Two limits: in a landing that
+// moves no compiler the two are one, and little is shown; and a derive's tool comes ready-made with std, so the consts' alone is made in
+// the project.
+use generators.{turn_at}
+use tested.{standing}
+use @std.engine.engine.{TRACE_SWITCH}
+use @std.io.{exists, list_dir, read_text}
+use @std.process.{cmd, inherited, tool, tool_at}
+use @std.test.{awaited, case_dir, must, same, write_file}
+use std_root.{STD_ROOT}
+
+let _ = standing()
+
+/// A project of all a build makes beside its own code, the consts of `n`: consts worked out by running them, a derive and C.
+type Project = { root: string }
+
+impl Project {
+    fn laid(n: int) {
+        write_file(
+            "${self.root}/avra.toml",
+            "[package]\nname = \"older\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"older\"\npath = \"main.av\"\n",
+        )
+        write_file("${self.root}/c/twice.c", "long long twice_of(long long n) { return n * 2; }\n")
+        write_file(
+            "${self.root}/told.av",
+            "use @std.derive.{Show}\nuse @std.meta.{derive, settled}\n\nextern fn twice_of(n: int) -> int\n\n@derive(Show)\nexport type Told = { n: int }\n\nfn grown(n: int) -> List<int> {\n    mut out: List<int> = []\n    for i in 0..n { out.push(i * i) }\n    out\n}\n\n@settled\nexport const SQUARES: List<int> = grown(${n})\n\nexport fn told() -> Told { Told { n: twice_of(SQUARES.length) } }\n",
+        )
+        write_file(
+            "${self.root}/main.av",
+            "use told.{SQUARES, told}\n\nprintln(\"\${SQUARES.map(\"\${it}\").join(\" \")} \${told().show()}\")\n",
+        )
+    }
+
+    /// What it prints once the compiler at `binary` has built it over the store `store`; or why it was
+    /// not built.
+    fn built(binary: string, store: string) -> string {
+        let env = inherited()
+            .with_var("AVRA_MACHINE_STORE_DIR", store)
+            .with_var(STD_ROOT, standing().std)
+        let build = cmd(tool_at("avra3", binary), ["build", self.root]) with { env: env }
+        match build.outcome() {
+            .Err(e) -> "did not begin: ${e.describe().message}",
+            .Ok(o) -> if o.exit is .Clean { self.prints() } else { "not built: ${o.out.stdout}${o.out.stderr}" },
+        }
+    }
+
+    /// Its build by the compiler at `binary` over the store `store` begun, traced, and not waited for.
+    fn begun(binary: string, store: string) {
+        let line = "{ \"$0\" build \"$1\" > \"$1/said\" 2>&1; echo $? > \"$1/ended\"; } > /dev/null 2>&1 &"
+        let env = inherited()
+            .with_var("AVRA_MACHINE_STORE_DIR", store)
+            .with_var(STD_ROOT, standing().std)
+            .with_var(TRACE_SWITCH, "1")
+        let _ = must(
+            (cmd(tool_at("sh", "/bin/sh"), ["-c", line, binary, self.root]) with { env: env }).run(),
+        )
+    }
+
+    /// Whether the build begun has said that it waits for a tool another build has the turn at.
+    fn waits() -> bool {
+        (read_text("${self.root}/said") catch "").contains(
+            "Q waits another build of a generator's tool",
+        )
+    }
+
+    /// Whether the build begun has ended.
+    fn ended() -> bool { exists("${self.root}/ended") }
+
+    fn prints() -> string {
+        match cmd(tool_at("older", "${self.root}/build/older"), []).outcome() {
+            .Ok(o) -> o.out.stdout.trim(),
+            .Err(e) -> "did not run: ${e.describe().message}",
+        }
+    }
+}
+
+/// What a project of `n` prints.
+fn printed(n: int) -> string { "${(0..n).map("${it * it}").join(" ")} Told { n: ${n * 2} }" }
+
+spec "a project an older compiler built" {
+    let older = must(tool("avra3")).path
+    let own = standing().compiler
+    let over = Project { root: "${case_dir()}/over" }
+    let fresh = Project { root: "${case_dir()}/fresh" }
+    over.laid(4)
+    let first = over.built(older, "${case_dir()}/store")
+    let tools = "${over.root}/.avra-cache/tool"
+    let made = (list_dir(tools) catch []).find(it.starts_with("tool-"))
+    let taken = over.built(own, "${case_dir()}/store")
+    over.laid(5)
+    let edited = over.built(own, "${case_dir()}/store")
+    fresh.laid(5)
+    let anew = fresh.built(own, "${case_dir()}/store-of-none")
+    let dir = "${tools}/${made ?? "none"}"
+    let stray = "${dir}/src/main.av"
+    over.laid(6)
+    write_file(stray, "another's")
+    let turn = must(turn_at(dir))
+    over.begun(own, "${case_dir()}/store")
+    let during = "${awaited(over.waits)} ${exists(stray)} ${over.ended()}"
+    turn.ended()
+    let waited = "${during} ${awaited(over.ended)} ${over.prints()} ${exists(stray)}"
+    then "was built by that one, and the tool it made for the consts stands there" { same("${first} ${made != null}", "${printed(4)} true") }
+    then "is built over what that one left, in its folder and its store" { same(taken, printed(4)) }
+    then "and once it is edited prints what it does built from nothing" { same("${edited} | ${anew}", "${printed(5)} | ${printed(5)}") }
+    then "while another build has the tool's turn nothing in its folder is taken away, and the build that waited is right once it ends" { same(waited, "true true false true ${printed(6)} false") }
+}

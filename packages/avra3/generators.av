@@ -49,11 +49,16 @@ use @std.io.{
     cleared,
     env,
     identity,
+    is_dir,
+    link_kind,
+    list_dir,
     make_dirs,
     opened_for_append,
     read_bytes,
     read_text,
     real_path,
+    remove,
+    removed_tree,
     this_process,
     write_text,
 }
@@ -64,6 +69,7 @@ use @std.engine.wall.{EngineWaited}
 use @std.engine.hash.{hash}
 use @std.engine.print.{own_print}
 use @std.engine.ran.{image_code}
+use @std.engine.sources.{left_out}
 use @std.path.{relative_path}
 use @std.process.{
     Command,
@@ -160,10 +166,38 @@ export fn tool_kind(dir: string) -> string? {
 /// have it in turn (`ToolTurn`), so a tool that runs is one its own maker built.
 fn tool_dir(root: string, manifest: string, program: string) -> string { "${root}${TOOLS}${hash("${manifest}\n${program}".bytes()).spelled()}" }
 
+/// The file a tool's program lies in, below its directory.
+const TOOL_ENTRY: string = "main.av"
+
 /// The directory the tool of a program's consts stands in, whatever consts it holds: a const added builds the tool the
 /// program had, over all that build kept. `name` is the tool's own (`tool_name`), which says whose consts they are, so two
 /// programs beneath one root have two.
 fn consts_dir(root: string, name: string) -> string { "${root}${TOOLS}${name}" }
+
+/// The file in a tool's directory that whoever has its turn holds locked.
+const TURN: string = "turn"
+
+/// Whether the program of the tool in `dir` is the one source there, once this has ended: any other is of a compiler that laid its
+/// tools otherwise, and a build would read it for this one's. What that compiler built stays, for the next build to take up. A link
+/// goes too, whatever its name, and what it points to stays as it was: a build writes nothing outside `dir`. Asked by who has the turn.
+fn stands_alone(dir: string) -> bool {
+    let strays = (list_dir(dir) catch []).filter(
+        (n) -> n != TURN &&
+            !left_out(n) &&
+            (is_link("${dir}/${n}") ||
+                n != TOOL_ENTRY && (n.ends_with(".av") || is_dir("${dir}/${n}"))),
+    )
+    strays.all((n) -> removed_tree("${dir}/${n}") is .Ok)
+}
+
+/// Whether what stands at `path` is a link, or a thing that is no file and no directory.
+fn is_link(path: string) -> bool { link_kind(path) is .Ok(.Other) }
+
+/// The directory `dir` made where none stands, and where a link to another does: whoever empties it reaches nothing elsewhere.
+fn own_dir(dir: string) -> Result<string, string> {
+    if is_link(dir) { let _ = remove(dir) catch _ -> dir }
+    make_dirs(dir) catch { fail unwritable(dir) }
+}
 
 /// The way from the directory of a tool back to the package at `root` it is made for: the same wherever that package lies, so a
 /// tool is told alike in each place. Where the package's cache is a link, from where that lies.
@@ -185,16 +219,16 @@ type ToolTurn = { lock: AppendFile }
 
 /// The turn at the tool in `dir`, waited for while another process has it; what stood in its way where none is had.
 fn turn_at(dir: string) -> Result<ToolTurn, string> {
-    let _ = make_dirs(dir) catch { fail unwritable(dir) }
-    let lock = opened_for_append("${dir}/turn") catch { fail unwritable(dir) }
+    let _ = own_dir(dir)?
+    let lock = opened_for_append("${dir}/${TURN}") catch { fail unwritable(dir) }
     while !(lock.locked() catch { fail unwritable(dir) }) { sleep(ms(TURN_MS)) }
     .Ok(ToolTurn { lock: lock })
 }
 
 /// That turn where nobody has it; none where another process does.
 fn turn_free(dir: string) -> Result<ToolTurn?, string> {
-    let _ = make_dirs(dir) catch { fail unwritable(dir) }
-    let lock = opened_for_append("${dir}/turn") catch { fail unwritable(dir) }
+    let _ = own_dir(dir)?
+    let lock = opened_for_append("${dir}/${TURN}") catch { fail unwritable(dir) }
     if lock.locked() catch { fail unwritable(dir) } { return .Ok(ToolTurn { lock: lock }) }
     let _ = lock.closed() catch _ -> 0
     .Ok(null)
@@ -494,9 +528,10 @@ impl ToolMaker {
     /// started. A development image: optimizing one takes longer than all it is run for.
     fn written(tool: ToolOwed) -> ToolPlan {
         let dir = tool.dir
-        let _ = make_dirs("${dir}/src") catch { return ToolPlan.Ended(ToolBuild.Stopped(unwritable(dir))) }
-        if !text_stood("${dir}/avra.toml", tool.manifest) ||
-            !text_stood("${dir}/src/main.av", tool.program) { return ToolPlan.Ended(ToolBuild.Stopped(unwritable(dir))) }
+        let _ = make_dirs(dir) catch { return ToolPlan.Ended(ToolBuild.Stopped(unwritable(dir))) }
+        if !stands_alone(dir) ||
+            !text_stood("${dir}/avra.toml", tool.manifest) ||
+            !text_stood("${dir}/${TOOL_ENTRY}", tool.program) { return ToolPlan.Ended(ToolBuild.Stopped(unwritable(dir))) }
         let refusal = refusal_cleared(dir)
         let lifts = [l! for c in tool.calls for l in [c.lift] if l != null]
         let environment = tool_env(dir, self.std, tool.generated)
@@ -598,7 +633,7 @@ impl ToolMaker {
             generating,
             shared,
         )
-        "[package]\nname = \"${tool_name(runs)}\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"tool\"\npath = \"src/main.av\"\n\n[tool]\nas_site = true\n${row}"
+        "[package]\nname = \"${tool_name(runs)}\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"tool\"\npath = \"${TOOL_ENTRY}\"\n\n[tool]\nas_site = true\n${row}"
     }
 }
 
@@ -660,7 +695,7 @@ impl ToolOwed {
 
     /// Whether its program lies where it stands, as it would be written.
     fn lies() -> bool {
-        (read_text("${self.dir}/src/main.av") catch "") == self.program &&
+        (read_text("${self.dir}/${TOOL_ENTRY}") catch "") == self.program &&
             (read_text("${self.dir}/avra.toml") catch "") == self.manifest
     }
 
