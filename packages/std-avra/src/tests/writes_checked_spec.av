@@ -24,11 +24,11 @@ fn said(text: string, kept: string = "") -> string {
 }
 
 /// The refusal of a write along `path` from a binding nothing writes.
-fn kept_whole(path: string) -> string { "`${path}` is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may" }
+fn kept_whole(path: string, what: string = "it") -> string { "cannot change `${path}`: ${what} is not `mut`" }
 
 /// The refusal of `arg` at a seat that writes through what it is handed.
-fn unfilled(arg: string) -> string {
-    "`${arg}` fills a seat that writes through it, and a seat that writes is filled by a `mut` place — a `mut` binding, a `mut` seat, or a path from one"
+fn unfilled(arg: string, why: string = "it is not a variable or a part of one") -> string {
+    "`${arg}` is passed to a `mut` parameter, but ${why}"
 }
 
 const BAG: string = "type Bag = { items: List<int> }\nimpl Bag {\n    mut fn add(n: int) { self.items.push(n) }\n    fn same_bag() -> Bag { self }\n}\n"
@@ -62,7 +62,7 @@ spec "a write to a const" {
 }
 
 /// The refusal of a write into `value`, which no binding holds.
-fn unheld(value: string) -> string { "`${value}` is a value no binding holds, and what is written into it no one reads" }
+fn unheld(value: string) -> string { "`${value}` is not stored anywhere, so this change is lost" }
 
 /// A row that writes into a value: the statement, and the value.
 type Into = { s: string, value: string }
@@ -137,7 +137,7 @@ spec "a write to a place in parentheses" {
                 same(said("${BAG}let k = Bag { items: [1] }\n(k).add(1)"), kept_whole("k")),
                 same(
                     said("${BAG}let k = Bag { items: [1] }\n(k).items = [1]"),
-                    kept_whole("(k).items"),
+                    kept_whole("(k).items", "`k`"),
                 ),
             ],
         )
@@ -162,10 +162,10 @@ spec "a write through `!` or `?.`" {
         all_of(
             [
                 same(said("${HELD}let a: R? = R { n: 0 }\na?.bump()"), kept_whole("a")),
-                same(said("${HELD}let a: R? = R { n: 0 }\na!.n = 1"), kept_whole("a!.n")),
+                same(said("${HELD}let a: R? = R { n: 0 }\na!.n = 1"), kept_whole("a!.n", "`a`")),
                 same(
                     said("${HELD}impl H { fn turn() { self.r?.bump() } }"),
-                    "`turn` writes `self`, and only a `mut fn` writes its receiver",
+                    "`turn` changes `self`, and only a `mut fn` may",
                 ),
             ],
         )
@@ -175,11 +175,11 @@ spec "a write through `!` or `?.`" {
             [
                 same(
                     said("${HELD}mut h: H? = H { r: null }\nh?.r.n = 2"),
-                    "`R?` may be absent, and a value that may be absent has no member `n`",
+                    "`R?` may be `null`, so `n` cannot be used on it directly",
                 ),
                 same(
                     said("${HELD}fn on(mut r: R?) { r! = R { n: 1 } }"),
-                    "`r` is a seat, and a seat is written along a path from it, never replaced whole",
+                    "cannot replace the parameter `r`: only parts of it can be changed",
                 ),
             ],
         )
@@ -188,7 +188,7 @@ spec "a write through `!` or `?.`" {
 
 spec "a receiver its own call hands on" {
     then "is refused at a seat, and in a lambda that carries it" {
-        let shared = (o: string, read: string) -> "the seat `self` writes through `${read}`, and the seat `${o}` of the same call reaches it through `${read}` — a place a seat writes through is handed to no other seat of its call"
+        let shared = (o: string, read: string) -> "this call changes `${read}` through the parameter `self`, and also passes it as `${o}` through `${read}`"
         let run = "type Bag = { items: List<int> }\nimpl Bag {\n    mut fn from(o: Bag) { self.items = o.items }\n    mut fn run(f: fn() -> int) { self.items.push(f()) }\n}\n"
         all_of(
             [
@@ -253,14 +253,17 @@ spec "a seat" {
                 same(said("${into}into([4])"), unfilled("[4]")),
                 same(said("${into}into(bag().items)"), unfilled("bag().items")),
                 same(said("${into}count(3)"), unfilled("3")),
-                same(said("${into}into(4)"), "`into` takes `List<int>` for `xs`, and this is `int`"),
+                same(
+                    said("${into}into(4)"),
+                    "argument `xs` of `into`: expected `List<int>`, found `int`",
+                ),
                 same(said("${into}into(ys)\ninto((ys))"), ""),
             ],
         )
     }
     then "taking a `state` place is filled by a binding, a field or a seat of that kind, and by nothing else" {
         let up = "type T = { state n: int, k: int }\nfn up(state c: int) { c = c + 1 }\nfn on(state c: int) { up(c) }\nlet t = T { n: 1, k: 2 }\nstate l = 3\n"
-        let refused = (arg: string) -> "`${arg}` fills a `state` seat, and a `state` seat takes a `state` place — a `state` binding, a `state` field, or a `state` seat passed on"
+        let refused = (arg: string) -> "expected a `state` for this parameter, found `${arg}`"
         all_of(
             [
                 same(said("${up}up(l)\non(l)\nup(t.n)"), ""),
@@ -275,7 +278,7 @@ spec "a seat" {
 
 /// The refusal of a write to `path` through the input `input`, which no `mut` marks.
 fn input_plain(path: string, input: string) -> string {
-    "`${path}` is written, and the input `${input}` is not marked `mut`: a write reaches the caller only where `mut` says so"
+    "cannot change `${path}`: the parameter `${input}` is not declared `mut`"
 }
 
 /// What a check of `call` says, a call of `run`, whose fn takes a `seat`.
@@ -321,7 +324,7 @@ spec "a write through a lambda's input" {
         )
     }
     then "the fn type it fills does not write is a write to a binding nothing marks" {
-        same(run_said("C", "run(c) { x ->\n    x.n = 2\n    x.n\n}"), kept_whole("x.n"))
+        same(run_said("C", "run(c) { x ->\n    x.n = 2\n    x.n\n}"), kept_whole("x.n", "`x`"))
     }
     then "from a name of the module asks no input" {
         same(

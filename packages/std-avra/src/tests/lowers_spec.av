@@ -150,13 +150,13 @@ spec "lowers — refusals speak" {
                 .refused
                 .map(it.voice.said)
                 .join("; "),
-            "`x` names a seat, and a fn value's seats have no names — only a declared fn's do",
+            "`x` cannot be given by name: only a declared function's parameters have names",
         )
     }
     then "a member read of a value that may be absent is refused: such a value has no member" {
         same(
             lowering_refused("type S = { of: List<int> }\nfn f(b: S?) -> int { b?.of.length ?? 0 }"),
-            "`List<int>?` may be absent, and a value that may be absent has no member `length`",
+            "`List<int>?` may be `null`, so `length` cannot be used on it directly",
         )
     }
     then "a method of a value that may be absent is refused where it is called: such a value has no member" {
@@ -164,7 +164,7 @@ spec "lowers — refusals speak" {
             lowering_refused(
                 "type S = { of: List<int> }\nfn f(b: S?) -> bool { b?.of.contains(1) ?? false }",
             ),
-            "`List<int>?` may be absent, and a value that may be absent has no member `contains`",
+            "`List<int>?` may be `null`, so `contains` cannot be used on it directly",
         )
     }
 }
@@ -192,7 +192,7 @@ spec "lowers — fns, attacked" {
     then "a call of what is no fn is refused by its typing, before it lowers" {
         same(
             avra_lowered("fn f() -> int { 1 }\nf()()").refused.map(it.voice.said).join("; "),
-            "this is called, and it is `int` — only a fn is called",
+            "only a function can be called, and this is `int`",
         )
     }
 }
@@ -206,7 +206,7 @@ spec "lowers — a hole's value" {
                 .concat(l.units.flat_map(it.refused))
                 .map("${it.voice.kind.word} ${it.voice.said}")
                 .join("; "),
-            "types.unlearned a value's type is learned from what it is, what it fills or what reads it, and nothing here says this one's",
+            "types.unlearned cannot infer the type of this value",
         )
     }
     then "a call types is shown as what the call gave it" {
@@ -249,7 +249,7 @@ spec "lowers — the host, attacked" {
     then "a fn that declares no answer is refused the value its block ends in" {
         same(
             program("fn f() { 1 }\nf()"),
-            " | a fn that declares no answer answers nothing, and this `int` would be dropped: `f` declares none",
+            " | `f` declares no return type, but its body returns `int`",
         )
     }
     then "a host fn's answer stands in a register the caller reads" {
@@ -332,23 +332,20 @@ spec "lowers — a program, attacked" {
     then "a mistyped program is refused by its typing, never lowered" {
         same(
             lowered_beside("println(1)", PRELUDE_TEXT),
-            "{; }; exit 0 | `println` takes `string` for `line`, and this is `int`",
+            "{; }; exit 0 | argument `line` of `println`: expected `string`, found `int`",
         )
     }
     then "a mistyped answer read by a call is refused, said over the fns it met" {
         same(
             lowered_beside("fn f() -> int { 1 }\nprintln(f())", PRELUDE_TEXT),
-            "{; }; exit 0 | `println` takes `string` for `line`, and this is `int`",
+            "{; }; exit 0 | argument `line` of `println`: expected `string`, found `int`",
         )
     }
 }
 
 spec "lowers — names" {
     then "a name nothing declares is refused by name, before any layout is asked" {
-        same(
-            lowered_beside("nope(\"x\")", PRELUDE_TEXT),
-            "{; }; exit 0 | `nope` is not defined — nothing in scope declares it, and no `use` brings it",
-        )
+        same(lowered_beside("nope(\"x\")", PRELUDE_TEXT), "{; }; exit 0 | `nope` is not defined")
     }
     then "a name the library declares is no stranger" { same("${lowered_beside("println(\"x\")", PRELUDE_TEXT).contains("not defined")}", "false") }
 }
@@ -432,7 +429,7 @@ spec "lowers — cells and loops" {
     then "a write to a name no `mut` binds is refused" {
         same(
             avra_lowered("let x = 1\nx = 2").refused.map(it.voice.said).join("; "),
-            "a write lands in a `mut` binding's cell, and this target names none",
+            "cannot assign to this: it is not a `mut` variable or a part of one",
         )
     }
 }
@@ -467,7 +464,7 @@ spec "lowers — a `state` binding" {
             [
                 same(
                     refused_of("${bump}bump(a, () -> { a.n = 2 })"),
-                    "the seat `r` writes through `a`, and the seat `f` of the same call reaches it through `a` — a place a seat writes through is handed to no other seat of its call",
+                    "this call changes `a` through the parameter `r`, and also passes it as `f` through `a`",
                 ),
                 same(refused_of("${bump}bump(a, () -> { b.n = 2 })"), ""),
             ],
@@ -493,7 +490,7 @@ spec "lowers — a `state` binding" {
     then "a `mut` one a lambda read is its own copy, written nowhere there" {
         same(
             refused_of("type R = { n: int }\nmut r = R { n: 1 }\nlet f = () -> { r.n = 2 }"),
-            "`r.n` is written, and `r` is a binding the lambda caught — a lambda writes no binding it caught",
+            "cannot change `r.n`: `r` is captured by the lambda, which has its own copy",
         )
     }
     then "a fn reads and writes the file's one box through the unit that keeps it" {
@@ -523,7 +520,7 @@ spec "lowers — comparisons" {
     then "`<` over text says what it takes" {
         same(
             avra_lowered("\"a\" < \"b\"").refused.map(it.voice.said).join("; "),
-            "`<` takes `int` or `float`, and this is `string`",
+            "`<` expects `int` or `float`, found `string`",
         )
     }
 }
@@ -627,7 +624,7 @@ spec "lowers — defer" {
     then "a write of a binding a deferred body reads is refused, for it would be lost" {
         same(
             lowering_refused("fn f() {\n    mut i = 1\n    defer { i = 3 }\n    avra_note(i)\n}"),
-            "`i` is written by the body of a `defer`, which reads `i` as it stood at the `defer` — the write would be lost",
+            "cannot change `i` in a `defer`: its body has a copy of `i`, so the change would be lost",
         )
     }
     then "a deferred body writes a binding of its own" {
@@ -715,7 +712,7 @@ spec "lowers — what an `if` asks" {
             lowering_refused(
                 "type S = { of: List<int> }\nfn f(b: S?) -> int {\n    while b?.of.length is 4 { return 1 }\n    0\n}",
             ),
-            "`List<int>?` may be absent, and a value that may be absent has no member `length`",
+            "`List<int>?` may be `null`, so `length` cannot be used on it directly",
         )
     }
 }
@@ -772,7 +769,7 @@ spec "lowers — a part after one of a type nothing lays out" {
         app.list(AvraSources { root: "src", paths: ["src/main.av"] })
         same(
             app.program("src/main.av").refused.map(it.voice.said).distinct().join(" | "),
-            "`Nowhere` is not defined — nothing in scope declares it, and no `use` brings it | `n` is read before it is bound",
+            "`Nowhere` is not defined | `n` is used before it is declared",
         )
     }
 }
@@ -797,19 +794,19 @@ spec "lowers — a record type spreading another's fields" {
     then "a spread of an enum is said: it brings no fields" {
         same(
             lowering_refused("enum E {\n    a\n}\ntype B = { n: int = 1, ..E }"),
-            "`..E` spreads a record's fields in place, and `E` is no record",
+            "`..E` needs a record type, and `E` is not one",
         )
     }
     then "a spread naming no record is said" {
         same(
             lowering_refused("type B = { n: int = 1, ..Nope }"),
-            "`..Nope` spreads a record's fields in place, and `Nope` is no record",
+            "`..Nope` needs a record type, and `Nope` is not one",
         )
     }
     then "two records spreading each other are said, each cycle and duplicate field in order" {
         same(
             lowering_refused("type A = { a: int = 1, ..B }\ntype B = { b: int = 2, ..A }"),
-            "`A`'s fields spread `B`, and the spreads come back to `A` — its fields would never end; `A` gives the field `a` twice — a record's fields stand once; `B`'s fields spread `A`, and the spreads come back to `B` — its fields would never end; `B` gives the field `b` twice — a record's fields stand once",
+            "`A` contains itself through the spread of `B`; `A` has the field `a` twice; `B` contains itself through the spread of `A`; `B` has the field `b` twice",
         )
     }
     then "a spread past a cycle never reached is lawful" {
@@ -817,25 +814,25 @@ spec "lowers — a record type spreading another's fields" {
             lowering_refused(
                 "type B = { b: int = 2, ..C }\ntype C = { c: int = 3, ..B }\ntype A = { ..B }",
             ),
-            "`B`'s fields spread `C`, and the spreads come back to `B` — its fields would never end; `B` gives the field `b` twice — a record's fields stand once; `C`'s fields spread `B`, and the spreads come back to `C` — its fields would never end; `C` gives the field `c` twice — a record's fields stand once",
+            "`B` contains itself through the spread of `C`; `B` has the field `b` twice; `C` contains itself through the spread of `B`; `C` has the field `c` twice",
         )
     }
     then "a field a spread brings twice is said" {
         same(
             lowering_refused("type C = { x: int = 1 }\ntype B = { x: int, ..C }"),
-            "`B` gives the field `x` twice — a record's fields stand once",
+            "`B` has the field `x` twice",
         )
     }
     then "two spreads bringing one field are said" {
         same(
             lowering_refused("type C = { x: int = 1 }\ntype B = { ..C, ..C }"),
-            "`B` gives the field `x` twice — a record's fields stand once",
+            "`B` has the field `x` twice",
         )
     }
     then "an own field a spread before it brings again is said" {
         same(
             lowering_refused("type C = { x: int = 1 }\ntype B = { ..C, x: int }"),
-            "`B` gives the field `x` twice — a record's fields stand once",
+            "`B` has the field `x` twice",
         )
     }
     then "a nested default from a spread and a default written after it both run" {
@@ -974,7 +971,7 @@ spec "lowers — branches, attacked" {
     then "a value `if` whose arms are of two types is refused by its typing, never lowered" {
         same(
             avra_lowered("if true { 1 } else { \"a\" }").refused.map(it.voice.said).join("; "),
-            "this is `string`, and `int` is wanted here — the two cannot be one",
+            "expected `int`, found `string`",
         )
     }
     then "a binding wider than its value lifts it: present, beside the value" {
@@ -986,13 +983,13 @@ spec "lowers — fns, scoped" {
     then "a fn body reading a top-level `let` is refused by its scope, before any register" {
         same(
             alone("let x = 1\nfn f() -> int { x }\nf()").refused.map(it.voice.said).join("; "),
-            "`x` is a run-time binding of the top level — a declaration sees declarations, not the values around it",
+            "a function cannot use the top-level variable `x`, which only exists at run time",
         )
     }
     then "and says how to read it instead" {
         same(
             alone("let x = 1\nfn f() -> int { x }\nf()").refused.map(it.shown()).join("; "),
-            "error[names.runtime_binding]: `x` is a run-time binding of the top level — a declaration sees declarations, not the values around it\n  = help: make `x` a `const` or a `state`, or pass it in as a parameter",
+            "error[names.runtime_binding]: a function cannot use the top-level variable `x`, which only exists at run time\n  = help: declare `x` as a `const` or a `state`, or pass it as a parameter",
         )
     }
 }
@@ -1041,7 +1038,7 @@ spec "lowers — self" {
     then "`self` outside a method refuses" {
         same(
             avra_lowered("self").refused.map(it.voice.said).join("; "),
-            "`self` is read only inside a method — an `impl`'s fn",
+            "`self` can only be used inside a method",
         )
     }
     then "`self` wears its impl's type where nothing else pins it" {
@@ -1050,7 +1047,7 @@ spec "lowers — self" {
                 .refused
                 .map(it.voice.said)
                 .join("; "),
-            "this is `Id`, and `bool` is wanted here — the two cannot be one",
+            "expected `bool`, found `Id`",
         )
     }
 }
@@ -1063,7 +1060,7 @@ spec "lowers — self, placed" {
             )
                 .map(it.voice.said)
                 .join(","),
-            "`self` is read only inside a method — an `impl`'s fn",
+            "`self` can only be used inside a method",
         )
     }
 }
@@ -1095,7 +1092,7 @@ spec "lowers — a jump, placed" {
             ]
                 .map(said)
                 .join(" | "),
-            "a jump in a loop's condition reads two ways — move it into the body | a jump in a loop's condition reads two ways — move it into the body",
+            "`break` and `continue` cannot be used in a loop's condition | `break` and `continue` cannot be used in a loop's condition",
         )
     }
 }
@@ -1107,7 +1104,7 @@ spec "lowers — lists" {
             "r0 = data; r1 = rt avra_array_len(r0); r2 = rt avra_array_sized(r1); r3 = 0; r4 = cell; *r4 = r3; loop; r5 = *r4; r6 = r5 < r1; while r6; r7 = 1; r8 = r5 + r7; *r4 = r8; {; r9 = rt avra_slot_get(r0, r5); r10 = rt avra_int_text(r9); rt avra_array_push(r2, r10); }; again; r11 = rt avra_strs_text(r2); rt avra_puts(r11)",
         )
     }
-    then "a list of words is packed, each element pushed in order" {
+    then "a list of strings is packed, each element pushed in order" {
         same(
             shown("let n = 1\n[n, 2]"),
             "r0 = 1; r1 = 2; r2 = rt avra_array_sized_words(r1); rt avra_array_push(r2, r0); r3 = 2; rt avra_array_push(r2, r3); r4 = rt avra_array_len(r2); r5 = rt avra_array_sized(r4); r6 = 0; r7 = cell; *r7 = r6; loop; r8 = *r7; r9 = r8 < r4; while r9; r10 = 1; r11 = r8 + r10; *r7 = r11; {; r12 = rt avra_slot_get(r2, r8); r13 = rt avra_int_text(r12); rt avra_array_push(r5, r13); }; again; r14 = rt avra_strs_text(r5); rt avra_puts(r14)",
@@ -1216,19 +1213,19 @@ spec "lowers — index, typed" {
     then "an index reads a list" {
         same(
             avra_lowered("let n: int = 3\nlet x = n[0]").refused.map(it.voice.said).join("; "),
-            "this is `int`, and a `List` whose parts are not known yet is wanted here — the two cannot be one",
+            "expected a `List` whose parts are not known yet, found `int`",
         )
     }
     then "a number literal read as a list is refused, once it settles as an int" {
         same(
             avra_lowered("let n = 3\nlet x = n[0]").refused.map(it.voice.said).join("; "),
-            "this is `int`, and a `List` whose parts are not known yet is wanted here — the two cannot be one",
+            "expected a `List` whose parts are not known yet, found `int`",
         )
     }
     then "an index is an int" {
         same(
             avra_lowered("let xs = [1]\nlet x = xs[\"a\"]").refused.map(it.voice.said).join("; "),
-            "this is `string`, and `int` is wanted here — the two cannot be one",
+            "expected `int`, found `string`",
         )
     }
 }
@@ -1281,7 +1278,7 @@ spec "lowers — records" {
                 .refused
                 .map(it.voice.said)
                 .join("; "),
-            "the field `b` is given no value, and it has no default",
+            "missing field `b`, which has no default",
         )
     }
 }
@@ -1333,7 +1330,7 @@ spec "a `for` lowers" {
         let l = avra_lowered("extern fn shown(n: int)\nfor c in \"ab\" { shown(1) }")
         same(
             l.refused.map(it.voice.said).join("; "),
-            "`string` cannot be walked — a `for` walks a list, a map, a set, a range or bytes",
+            "`for` cannot loop over `string`: it needs a list, a map, a set, a range or bytes",
         )
     }
 }
@@ -1359,7 +1356,7 @@ spec "a jump lowers" {
             .join("; ")
         same(
             "${refused("let y = 1\nfor i in 0..5 { continue y }")} / ${refused("for x in 0..5 {\n    let f = () -> { for y in 0..2 { break x } }\n    f()\n}")}",
-            "`continue` names a loop by its `for`'s binder, and `y` is no enclosing `for`'s here / `break` names a loop by its `for`'s binder, and `x` is no enclosing `for`'s here",
+            "no loop around this `continue` has the variable `y` / no loop around this `break` has the variable `x`",
         )
     }
     then "a jump naming a `for`'s binder leaves each loop inside it" {
@@ -1397,7 +1394,7 @@ spec "a jump outside a loop" {
     then "is refused, never lowered" {
         same(
             avra_lowered("break").refused.map(it.voice.said).join("; "),
-            "a `break` or a `continue` stands in a loop",
+            "`break` and `continue` can only be used inside a loop",
         )
     }
 }
@@ -1433,7 +1430,7 @@ spec "a comparison with `null`" {
                 .refused
                 .map(it.voice.said)
                 .join("; "),
-            "`<` reads no absence — only `==` and `!=` compare with `null`",
+            "`<` cannot compare a value that may be `null`: only `==` and `!=` can",
         )
     }
 }
@@ -1472,7 +1469,7 @@ spec "lowers — a `state` seat" {
                 refused_of(
                     "fn bump(state n: int) {\n    n = n + 1\n}\nfn act() {\n    state c: int = 0\n    bump(c)\n}\nact()",
                 ),
-                "${refused_of("fn bump(state n: int) {\n    n = n + 1\n}\nbump(1)").contains("`state` seat")}",
+                "${refused_of("fn bump(state n: int) {\n    n = n + 1\n}\nbump(1)").contains("expected a `state`")}",
             ].join(" "),
             " true",
         )
@@ -1796,7 +1793,7 @@ spec "a static fn, misused" {
             intrinsics_of(
                 "type Pt = { x: int, y: int }\nimpl Pt {\n    fn get() -> int { self.x }\n}\nlet a = Pt.get()",
             ),
-            " | `get` is called on a value of `Pt`, and this is `Pt`'s name — only a `static fn` is called on it",
+            " | `get` is not a `static fn`, so it cannot be called on the type `Pt`",
         )
     }
     then "a static is refused on a value" {
@@ -1804,7 +1801,7 @@ spec "a static fn, misused" {
             intrinsics_of(
                 "type Pt = { x: int, y: int }\nimpl Pt {\n    static fn at(x: int) -> Pt { Pt { x: x, y: 0 } }\n}\nlet p = Pt.at(1)\nlet q = p.at(2)",
             ),
-            " | `at` is a `static fn` of `Pt`, called on its name — `Pt.at(…)` — never on a value",
+            " | `at` is a `static fn` of `Pt`, so it cannot be called on a value",
         )
     }
 }
@@ -1953,7 +1950,7 @@ spec "lowers — a declared fn read as a value, attacked" {
         let l = avra_lowered("fn id<T>(x: T) -> T { x }\nlet f = id")
         same(
             l.refused.map(it.voice.said).join(" | "),
-            "a generic fn is not a value — `id` has no single signature to wear",
+            "the generic function `id` cannot be used as a value, because it has no single type",
         )
     }
 }
@@ -2102,7 +2099,7 @@ spec "lowers — a method read uncalled is the lambda calling it, its receiver r
             program(
                 "type S = { by: int }\nimpl S {\n    mut fn grow() { self.by = self.by + 1 }\n}\nlet s = S { by: 3 }\nlet f = s.grow",
             ),
-            " | a method that writes its receiver is not a value — `grow` would write a copy nobody reads",
+            " | the `mut` method `grow` cannot be used as a value: it would change a copy",
         )
     }
 }
@@ -2200,7 +2197,7 @@ spec "lowers — a binding refused where it is bound says nothing more where it 
         )
         same(
             l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said).join("; "),
-            "a value's type is learned from what it is, what it fills or what reads it, and nothing here says this one's",
+            "cannot infer the type of this value",
         )
     }
     then "a lambda's catch, however deep" {
@@ -2294,7 +2291,7 @@ spec "lowers — `.f(…)` is the member `f` named, then called" {
             program(
                 "type H = { f: fn(int) -> int }\nimpl H {\n    fn f(x: int) -> int { x }\n}\nfn g(h: H) -> int { h.f(1) }\nfn k(h: H) -> int { (h.f)(1) }",
             ),
-            " | `H` has a field holding a fn and a method both named `f`, and a call of `.f(…)` names neither",
+            " | `.f(…)` is ambiguous: `H` has both a function field and a method named `f`",
         )
     }
     then "a field holding no fn and a method of one name: the call calls the method" {
@@ -2501,7 +2498,7 @@ spec "lowers — the address of a box" {
             lowering_refused(
                 "extern fn avra_box_key(cell: ptr) -> int\nlet k = avra_box_key(ptr.of(3))",
             ),
-            "`ptr.of` answers the address of a value held in a box, and this value is held in none",
+            "`ptr.of` cannot take the address of this value, which is not stored in memory",
         )
     }
 }

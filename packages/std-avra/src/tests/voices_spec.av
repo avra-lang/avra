@@ -4,6 +4,7 @@ use @std.engine.engine.{Engine, engine}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
 use @std.test.{same}
+use @std.text.{ascii_lower}
 use items.{AvraLabel, AvraPackageFile, AvraSourceFile, AvraSpan, AvraVoice, voice_kind}
 use lowers.{avra_lowered}
 use package.{AvraPackage, AvraPlacedSaid, AvraSources}
@@ -222,6 +223,70 @@ fn shape_fault(r: AvraVoiceRow, s: AvraVoiceShape) -> string {
 /// How many rows owe the program that mends their witness. It only falls: a new row writes its own.
 const OWED_MENDED: int = 384
 
+/// A word of this tree's own, `own` in each of its forms, and what a programmer calls it: `plain`.
+type AvraOwnWord = { plain: string, own: string }
+
+/// Each such word that no row says outside backticks. A row that needs one wants another sentence.
+const OWN_WORDS: List<AvraOwnWord> = table<AvraOwnWord> {
+    plain                 | own
+    "return, result"      | "answer, answers, answered, answering"
+    "parameter, argument" | "seat, seats, seated"
+    "function"            | "fn, fns"
+    "pass, give"          | "fill, fills, filled, filling, unfilled, hand, hands, handed"
+    "annotation"          | "mark, marks, marked, unmarked"
+    "case, branch"        | "arm, arms"
+    "is"                  | "stand, stands, stood, standing, lies, laid"
+    "`null`, missing"     | "absent, absence"
+    "placeholder"         | "hole, holes"
+    "string"              | "texts"
+    "byte"                | "octet, octets"
+    "boolean"             | "truth, truths"
+    "integer, `float`"    | "whole number, whole numbers, fraction, fractions"
+    "compute, run"        | "worked out, anew, settled"
+    "fix"                 | "mend, mends, mended"
+    "next to"             | "beside"
+    "separated"           | "parted"
+    "remove, ignore"      | "drop, drops, dropped"
+    "collect"             | "gather, gathers, gathered, gathering"
+    "have, use"           | "wear, wears, worn, hear, hears, heard"
+    "method"              | "verb, verbs"
+    "files, the network"  | "the world"
+    "an item, a range"    | "stretch, stretches"
+    "module, author"      | "maker, makers"
+}
+
+/// What parts two words, where no space does.
+const PARTINGS: List<string> = [",", ".", ":", ";", "(", ")", "'", "\n"]
+
+/// `text` with what backticks hold, and each place a fill goes, left out.
+fn prose(text: string) -> string {
+    let plain = [p for i, p in text.split("`") if i % 2 == 0].join(" ")
+    [if i == 0 { p } else { p.split("}").drop(1).join("}") } for i, p in plain.split("\${")].join(
+        " ",
+    )
+}
+
+/// Every sentence of the row `r`: its law, its help, its fix, its shapes, and what its golden tells with the fills in.
+fn sentences(r: AvraVoiceRow) -> List<string> {
+    let told = r.golden.split("\n").filter((l) -> !l.contains(" | "))
+    let fixed = if r.fix == null { [] } else { [r.fix!.description] }
+    [
+        r.law,
+        r.help,
+        (told.first() ?? "").split("]: ").drop(1).join("]: "),
+        ..fixed,
+        ..r.shapes.map(it.says),
+        ..told.drop(1),
+    ]
+}
+
+/// Each word of the tree's own the row `r` says, with what to say for it.
+fn own_said(r: AvraVoiceRow) -> List<string> {
+    let prosed = ascii_lower(sentences(r).map(prose).join(" "))
+    let apart = " ${PARTINGS.fold(prosed, (text, p) -> text.replace(p, " "))} "
+    ["${r.kind.word}: `${own}`, which a reader calls ${w.plain}" for w in OWN_WORDS for own in w.own.split(", ") if apart.contains(" ${own} ")]
+}
+
 /// Whether `r` names its kind and law and has a help, a witness and a golden.
 fn row_names(r: AvraVoiceRow) -> bool {
     r.kind.word != "" && r.law != "" && r.help != "" && r.witness != "" && r.golden != ""
@@ -278,13 +343,13 @@ spec "voices — a parse" {
     then "a keyword taken as a name is one mistake: said at the binding, the read a label of it" {
         same(
             placed("let catch = 3\nprintln(\"\${catch}\")\n"),
-            "1:5 `catch` is one of the language's own words, and cannot stand as a name [2:12 `catch` is taken as a name here too]",
+            "1:5 `catch` is a keyword, and cannot be used as a name [2:12 `catch` is used as a name here too]",
         )
     }
     then "a keyword where a name is wanted is said once, as the keyword it is" {
         same(
             placed("let catch = 3\nlet n = 1\n"),
-            "1:5 `catch` is one of the language's own words, and cannot stand as a name",
+            "1:5 `catch` is a keyword, and cannot be used as a name",
         )
     }
 }
@@ -327,6 +392,16 @@ spec "voices — the registry" {
     then "no more rows than before owe a mended witness" {
         same("${avra_voices().filter(it.mending() == null).length}", "${OWED_MENDED}")
     }
+    then "no row says a word of the tree's own where a programmer has one" {
+        same(avra_voices().flat_map(own_said).join("\n"), "")
+    }
+    then "one said in a help is told, with what to say for it; one in backticks, or that is a fill, is not" {
+        let r = avra_voices()[0]
+        same(
+            own_said(r with { help: "give the seat, `fn`, a value: \${mark}" }).join("\n"),
+            "${r.kind.word}: `seat`, which a reader calls parameter, argument",
+        )
+    }
     then "a row said at a site carries its kind and help" {
         same(avra_voices().filter((r) -> !said_carries(r)).map(it.kind.word).join(", "), "")
     }
@@ -338,7 +413,7 @@ spec "voices — the registry" {
         let compared = NULLABLE_COMPARED.said({"s": "<"})
         same(
             "${member.kind.word} ${member.said} | ${member.help ?? ""} || ${compared.kind.word} ${compared.said}",
-            "nullable.member `P?` may be absent, and a value that may be absent has no member `x` | reach through the absence with `?.x`, answer it first with `??`, or name what is there: `let v? = … else { … }` || nullable.compared `<` reads no absence — only `==` and `!=` compare with `null`",
+            "nullable.member `P?` may be `null`, so `x` cannot be used on it directly | write `?.x`, give a value for `null` with `??`, or unwrap it first: `let v? = … else { … }` || nullable.compared `<` cannot compare a value that may be `null`: only `==` and `!=` can",
         )
     }
 }
@@ -429,7 +504,7 @@ spec "voices — one rendering for every command" {
         )
         same(
             AvraPlacedSaid { file: absent_file, voice: v, span: AvraSpan { from: 5, to: 6 } }.told(),
-            "p/src/never_written_here.av: error[k.k]: bad\n  p/src/never_written_here.av: here\n  note: `p/src/never_written_here.av` could not be read, so the place in it is not known\n  = help: fix",
+            "p/src/never_written_here.av: error[k.k]: bad\n  p/src/never_written_here.av: here\n  note: `p/src/never_written_here.av` could not be read, so its position is not known\n  = help: fix",
         )
     }
     then "a build's refusal is the told rendering a check prints" {

@@ -5,17 +5,17 @@ use facts.{seat_type}
 use seats_filled.{AvraHand}
 use items.{AvraVoice, avra_shown, voice_kind}
 use defects.{defect}
-use voices.{AvraVoiceEdit, AvraVoiceFix, AvraVoiceRow, voice}
+use voices.{ANSWERED_FIRST, AvraVoiceEdit, AvraVoiceFix, AvraVoiceRow, voice}
 
 /// A lambda writes no binding it caught: what it holds is its own copy, and a write there lands where no reader looks.
 @voice
 export const CLOSURE_CAUGHT_WRITE: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("closures.caught_write"),
-    law: "`\${path}` is written, and `\${name}` is a binding the lambda caught — a lambda writes no binding it caught",
+    law: "cannot change `\${path}`: `\${name}` is captured by the lambda, which has its own copy",
     help: "\${mend}",
     witness: "let held = [1, 2]\nlet _ = () -> { held[0] = 9 }",
     mended: null,
-    golden: "witness.av:2:17: error[closures.caught_write]: `held[0]` is written, and `held` is a binding the lambda caught — a lambda writes no binding it caught\n   |\n 2 | let _ = () -> { held[0] = 9 }\n   |                 ^^^^^^^\n  = help: hold it in a `Cell` and write through that, or have the lambda answer the new value and store it where `held` is bound",
+    golden: "witness.av:2:17: error[closures.caught_write]: cannot change `held[0]`: `held` is captured by the lambda, which has its own copy\n   |\n 2 | let _ = () -> { held[0] = 9 }\n   |                 ^^^^^^^\n  = help: put it in a `Cell`, or return the new value from the lambda and store it where `held` is declared",
 }
 
 /// The refusal a write along the path `path` from the binding `name` a lambda caught earns.
@@ -23,7 +23,7 @@ export fn caught_written(path: string, name: string) -> AvraVoice {
     caught(
         path,
         name,
-        "hold it in a `Cell` and write through that, or have the lambda answer the new value and store it where `${name}` is bound",
+        "put it in a `Cell`, or return the new value from the lambda and store it where `${name}` is declared",
     )
 }
 
@@ -32,7 +32,7 @@ export fn caught_self_written(path: string, name: string) -> AvraVoice {
     caught(
         path,
         name,
-        "write it in the method's own body, where a loop and a comprehension run: `for x in xs { … }`, or `[… for x in xs]` to keep what each turn answers",
+        "change it in the method's own body, with a loop: `for x in xs { … }`, or `[… for x in xs]` to keep the results",
     )
 }
 
@@ -42,11 +42,11 @@ fn caught(path: string, name: string, mend: string) -> AvraVoice { CLOSURE_CAUGH
 @voice
 export const CLOSURES_NOT_FN: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("closures.not_fn"),
-    law: "this is called, and it is `\${ty}` — only a fn is called",
-    help: "name a fn here, or read the value without `(…)`",
+    law: "only a function can be called, and this is `\${ty}`",
+    help: "call a function, or remove the `(…)` to use the value",
     witness: "let size = 3\nlet _ = size(2)\n",
     mended: "let size = 3\nlet _ = size\n",
-    golden: "witness.av:2:13: error[closures.not_fn]: this is called, and it is `int` — only a fn is called\n   |\n 2 | let _ = size(2)\n   |             ^^^\n  = help: name a fn here, or read the value without `(…)`",
+    golden: "witness.av:2:13: error[closures.not_fn]: only a function can be called, and this is `int`\n   |\n 2 | let _ = size(2)\n   |             ^^^\n  = help: call a function, or remove the `(…)` to use the value",
 }
 
 /// A call of a value that is no fn.
@@ -59,11 +59,11 @@ export fn unwritable_seat(left: string, right: string) -> AvraVoice { CLOSURES_M
 @voice
 export const CLOSURE_UNFILLED_SEAT: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("closures.unfilled_seat"),
-    law: "the seat `\${seat}` has no default, and the call fills it neither where an argument stands nor by name",
-    help: "hand `\${name}` a value where it stands among the arguments",
+    law: "missing argument `\${seat}`: the parameter has no default",
+    help: "pass a value for `\${name}`",
     witness: "fn f(n: int, by: string) -> int { n }\nlet _: int = f(1)",
     mended: null,
-    golden: "witness.av:2:15: error[closures.unfilled_seat]: the seat `by: string` has no default, and the call fills it neither where an argument stands nor by name\n   |\n 2 | let _: int = f(1)\n   |               ^^^\n  = help: hand `by` a value where it stands among the arguments",
+    golden: "witness.av:2:15: error[closures.unfilled_seat]: missing argument `by: string`: the parameter has no default\n   |\n 2 | let _: int = f(1)\n   |               ^^^\n  = help: pass a value for `by`",
 }
 
 /// Why a call that leaves the seat `name` of the type `t` is refused: the type said only where it is known whole.
@@ -77,11 +77,11 @@ export fn unfilled_seat(name: string, t: SyntaxType) -> AvraVoice {
 @voice
 export const CLOSURE_PAST_SEATS: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("closures.past_seats"),
-    law: "this call hands over \${given}, and the fn takes \${takes}: each argument fills a seat of its own",
-    help: "leave off what no seat takes, or name a fn that takes as many",
+    law: "too many arguments: expected \${takes}, found \${given}",
+    help: "remove the extra arguments, or call a function that takes them",
     witness: "fn f(n: int) -> int { n }\nlet _: int = f(1, 2)",
     mended: null,
-    golden: "witness.av:2:15: error[closures.past_seats]: this call hands over 2, and the fn takes 1: each argument fills a seat of its own\n   |\n 2 | let _: int = f(1, 2)\n   |               ^^^^^^\n  = help: leave off what no seat takes, or name a fn that takes as many",
+    golden: "witness.av:2:15: error[closures.past_seats]: too many arguments: expected 1, found 2\n   |\n 2 | let _: int = f(1, 2)\n   |               ^^^^^^\n  = help: remove the extra arguments, or call a function that takes them",
 }
 
 /// Why a call of `given` arguments of a fn of `takes` seats is refused.
@@ -91,15 +91,15 @@ export fn past_seats(given: int, takes: int) -> AvraVoice { CLOSURE_PAST_SEATS.s
 @voice
 export const CLOSURE_SEATS_UNHANDED: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("closures.seats_unhanded"),
-    law: "a fn handed as a value wears every seat, one with a default too: `\${name}` takes \${takes}, and is handed \${given} here",
-    help: "hand a lambda that calls it: `\${lambda}`",
+    law: "`\${name}` takes \${takes} arguments, but is called with \${given} here: its defaults do not apply when it is passed as a value",
+    help: "pass a lambda that calls it: `\${lambda}`",
     fix: AvraVoiceFix {
-        description: "hand a lambda that calls it",
+        description: "pass a lambda that calls it",
         edits: [AvraVoiceEdit { from: 72, to: 76, text: "(a) -> held(a)" }],
     },
     witness: "fn held(n: int, by: int = 1) -> int { n * by }\nlet _f: fn(int) -> int = held",
     mended: null,
-    golden: "witness.av:2:26: error[closures.seats_unhanded]: a fn handed as a value wears every seat, one with a default too: `held` takes 2, and is handed 1 here\n   |\n 2 | let _f: fn(int) -> int = held\n   |                          ^^^^\n  = help: hand a lambda that calls it: `(a) -> held(a)`",
+    golden: "witness.av:2:26: error[closures.seats_unhanded]: `held` takes 2 arguments, but is called with 1 here: its defaults do not apply when it is passed as a value\n   |\n 2 | let _f: fn(int) -> int = held\n   |                          ^^^^\n  = help: pass a lambda that calls it: `(a) -> held(a)`",
 }
 
 /// Why the fn read as `name`, of `takes` seats, fills no place that hands it `given`.
@@ -121,11 +121,11 @@ export fn seats_unhanded(name: string, given: int, takes: int) -> AvraVoice {
 @voice
 export const CLOSURE_UNNAMED_SEAT: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("closures.unnamed_seat"),
-    law: "no seat is named `\${name}`",
-    help: "name a seat the fn declares, or pass the argument bare",
+    law: "no parameter is named `\${name}`",
+    help: "use the name of a parameter, or pass the argument without a name",
     witness: "fn f(n: int, by: int = 1) -> int { n }\nlet _: int = f(1, bye: 2)",
     mended: null,
-    golden: "witness.av:2:15: error[closures.unnamed_seat]: no seat is named `bye`\n   |\n 2 | let _: int = f(1, bye: 2)\n   |               ^^^^^^^^^^^\n  = help: name a seat the fn declares, or pass the argument bare",
+    golden: "witness.av:2:15: error[closures.unnamed_seat]: no parameter is named `bye`\n   |\n 2 | let _: int = f(1, bye: 2)\n   |               ^^^^^^^^^^^\n  = help: use the name of a parameter, or pass the argument without a name",
 }
 
 /// Why an argument passed by the name `name`, which no seat wears, is refused.
@@ -135,11 +135,11 @@ export fn unnamed_seat(name: string) -> AvraVoice { CLOSURE_UNNAMED_SEAT.said({"
 @voice
 export const CLOSURE_SEATED_TWICE: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("closures.seated_twice"),
-    law: "the seat `\${name}` is filled twice — once where an argument stands, once by name",
-    help: "pass each seat once",
+    law: "the parameter `\${name}` is given twice, once by position and once by name",
+    help: "pass each argument once",
     witness: "fn f(n: int, by: int = 1) -> int { n }\nlet _: int = f(1, n: 2)",
     mended: null,
-    golden: "witness.av:2:15: error[closures.seated_twice]: the seat `n` is filled twice — once where an argument stands, once by name\n   |\n 2 | let _: int = f(1, n: 2)\n   |               ^^^^^^^^^\n  = help: pass each seat once",
+    golden: "witness.av:2:15: error[closures.seated_twice]: the parameter `n` is given twice, once by position and once by name\n   |\n 2 | let _: int = f(1, n: 2)\n   |               ^^^^^^^^^\n  = help: pass each argument once",
 }
 
 /// Why a call that fills the seat `name` twice is refused.
@@ -149,11 +149,11 @@ export fn seated_twice(name: string) -> AvraVoice { CLOSURE_SEATED_TWICE.said({"
 @voice
 export const CLOSURE_NAMELESS_SEATS: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("closures.nameless_seats"),
-    law: "`\${name}` names a seat, and a fn value's seats have no names — only a declared fn's do",
-    help: "pass the argument bare, where its seat stands",
+    law: "`\${name}` cannot be given by name: only a declared function's parameters have names",
+    help: "pass the argument by position, without a name",
     witness: "let g = (v: int) -> v\nlet _: int = g(v: 2)",
     mended: null,
-    golden: "witness.av:2:15: error[closures.nameless_seats]: `v` names a seat, and a fn value's seats have no names — only a declared fn's do\n   |\n 2 | let _: int = g(v: 2)\n   |               ^^^^^^\n  = help: pass the argument bare, where its seat stands",
+    golden: "witness.av:2:15: error[closures.nameless_seats]: `v` cannot be given by name: only a declared function's parameters have names\n   |\n 2 | let _: int = g(v: 2)\n   |               ^^^^^^\n  = help: pass the argument by position, without a name",
 }
 
 /// Why a call of a fn value naming the seat `name` is refused.
@@ -163,11 +163,11 @@ export fn nameless_seats(name: string) -> AvraVoice { CLOSURE_NAMELESS_SEATS.sai
 @voice
 export const CLOSURE_UNFIT_ARGUMENT: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("closures.unfit_argument"),
-    law: "\${called} takes \${takes} \${place}, and this is \${value}",
+    law: "\${place} of \${called}: expected \${takes}, found \${value}",
     help: "\${mend}",
     witness: "fn f(n: int) -> int { n }\nlet _: int = f(true)",
     mended: null,
-    golden: "witness.av:2:16: error[closures.unfit_argument]: `f` takes `int` for `n`, and this is `bool`\n   |\n 2 | let _: int = f(true)\n   |                ^^^^\n  = help: hand `f` a value of `int`, or convert this one",
+    golden: "witness.av:2:16: error[closures.unfit_argument]: argument `n` of `f`: expected `int`, found `bool`\n   |\n 2 | let _: int = f(true)\n   |                ^^^^\n  = help: pass `int`, or convert this value to it",
 }
 
 /// What is `given` where the variant or member `member` takes `takes`.
@@ -176,33 +176,40 @@ export fn unfit_part(member: string, takes: string, given: string) -> AvraVoice 
         {
             "called": "`.${member}`",
             "takes": takes,
-            "place": "here",
+            "place": "this argument",
             "value": given,
-            "mend": "give `.${member}` a value of ${takes}, or convert the value to one",
+            "mend": "pass ${takes}, or convert this value to it",
         },
     )
 }
 
 /// Why the fn called by the name `called`, or a value's by none, is refused `u` in the seat it names `seat`, or by no name.
 export fn unfit_argument(called: string, seat: string, u: SyntaxUnseated) -> AvraVoice {
-    let by = if called.is_empty() { "the fn called" } else { "`${called}`" }
+    let by = if called.is_empty() { "the function" } else { "`${called}`" }
     CLOSURE_UNFIT_ARGUMENT.said(
         {
             "called": by,
             "takes": u.takes,
-            "place": if seat.is_empty() { "here" } else { "for `${seat}`" },
+            "place": if seat.is_empty() { "this argument" } else { "argument `${seat}`" },
             "value": u.value,
             "mend": when {
-                u.absent -> "answer its absence first — `x ?? …`, `x!`, or read it where `if x != null { … }` found it"
-                !u.wraps.is_empty() -> "say it is one — `${u.wraps}(…)`"
-                _ -> "hand ${by} a value of ${u.takes}, or convert this one"
+                u.absent -> ANSWERED_FIRST
+                !u.wraps.is_empty() -> "wrap it: `${u.wraps}(…)`"
+                _ -> "pass ${u.takes}, or convert this value to it"
             },
         },
     )
 }
 
 /// A seat that writes through what it is handed is filled by a place a write may land.
-export fn unplaced_writing_seat(arg: string) -> AvraVoice { CLOSURES_MUT_ARGUMENT.said({"arg": arg}) }
+export fn unplaced_writing_seat(arg: string) -> AvraVoice { CLOSURES_MUT_ARGUMENT.said({"arg": arg, "why": "it is not a variable or a part of one"}) }
+
+/// The same of an argument whose variable `name` is not one a write may land in.
+export fn unmarked_argument(arg: string, name: string) -> AvraVoice {
+    CLOSURES_MUT_ARGUMENT.said(
+        {"arg": arg, "why": if name == arg { "it is not `mut`" } else { "`${name}` is not `mut`" }},
+    )
+}
 
 /// A program typing holds hands a seat that writes a place.
 export fn unplaced_handed(arg: string) -> AvraVoice {
@@ -226,15 +233,15 @@ export fn shared_writing_seat(w: AvraHand, o: AvraHand) -> AvraVoice {
 @voice
 export const CLOSURE_INPUT_UNMARKED: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("closures.input_unmarked"),
-    law: "`\${path}` is written, and the input `\${input}` is not marked `mut`: a write reaches the caller only where `mut` says so",
+    law: "cannot change `\${path}`: the parameter `\${input}` is not declared `mut`",
     help: "write `\${marked}`",
     fix: AvraVoiceFix {
-        description: "mark the input `mut`",
+        description: "declare the parameter `mut`",
         edits: [AvraVoiceEdit { from: 102, to: 102, text: "mut " }],
     },
     witness: "type C = { n: int }\nfn run(mut c: C, f: fn(mut C) -> int) -> int { f(c) }\nmut c = C { n: 1 }\nrun(c) { x ->\n    x.n = 2\n    x.n\n}",
     mended: null,
-    golden: "witness.av:5:5: error[closures.input_unmarked]: `x.n` is written, and the input `x` is not marked `mut`: a write reaches the caller only where `mut` says so\n   |\n 5 |     x.n = 2\n   |     ^^^\n  = help: write `{ mut x -> … }`",
+    golden: "witness.av:5:5: error[closures.input_unmarked]: cannot change `x.n`: the parameter `x` is not declared `mut`\n   |\n 5 |     x.n = 2\n   |     ^^^\n  = help: write `{ mut x -> … }`",
 }
 
 /// The refusal a write of `path` earns, through the input `input` of a lambda that would write it named as `marked`.
@@ -246,37 +253,37 @@ export fn input_unmarked(path: string, input: string, marked: string) -> AvraVoi
 @voice
 export const ANSWER_WRITTEN: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("closures.answer_written"),
-    law: "a lambda writes no answer type: its body says it",
-    help: "take the `->` and the type out",
+    law: "a lambda's return type is not written: it comes from its body",
+    help: "remove the `->` and the type",
     fix: AvraVoiceFix {
-        description: "take the answer type out",
+        description: "remove the return type",
         edits: [AvraVoiceEdit { from: 20, to: 27, text: "" }],
     },
     witness: "let _f = fn(x: int) -> int { x }\n",
     mended: null,
-    golden: "witness.av:1:21: error[closures.answer_written]: a lambda writes no answer type: its body says it\n   |\n 1 | let _f = fn(x: int) -> int { x }\n   |                     ^^\n  = help: take the `->` and the type out",
+    golden: "witness.av:1:21: error[closures.answer_written]: a lambda's return type is not written: it comes from its body\n   |\n 1 | let _f = fn(x: int) -> int { x }\n   |                     ^^\n  = help: remove the `->` and the type",
 }
 
 /// A lambda's body stands past its `->`.
 @voice
 export const ARROWLESS: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("closures.arrowless"),
-    law: "`(…)` is read here as a lambda's parameters, and `->` follows them",
-    help: "write `->` before its body; where a test is meant, write it in the `(…)`",
+    law: "expected `->` after a lambda's parameters",
+    help: "write `->` before its body; if `(…)` is a condition, write the whole condition inside it",
     fix: AvraVoiceFix {
         description: "write the `->`",
         edits: [AvraVoiceEdit { from: 18, to: 18, text: "-> " }],
     },
     witness: "let _f = (x: int) { x }\n",
     mended: null,
-    golden: "witness.av:1:17: error[closures.arrowless]: `(…)` is read here as a lambda's parameters, and `->` follows them\n   |\n 1 | let _f = (x: int) { x }\n   |                 ^\n  = help: write `->` before its body; where a test is meant, write it in the `(…)`",
+    golden: "witness.av:1:17: error[closures.arrowless]: expected `->` after a lambda's parameters\n   |\n 1 | let _f = (x: int) { x }\n   |                 ^\n  = help: write `->` before its body; if `(…)` is a condition, write the whole condition inside it",
 }
 
 /// A lambda's parameters stand in parentheses, one alone too: bare names before `->` are a block's head.
 @voice
 export const BARE_SEATED: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("closures.bare_seat"),
-    law: "a lambda's parameters stand in parentheses, and what stands before this `->` is in none",
+    law: "a lambda's parameters must be in parentheses, and there are none before this `->`",
     help: "wrap the parameter: `(q) -> …`, or all of them: `(a, b) -> …`",
     fix: AvraVoiceFix {
         description: "wrap the parameter",
@@ -287,7 +294,7 @@ export const BARE_SEATED: AvraVoiceRow = AvraVoiceRow {
     },
     witness: "fn run(f: fn(int) -> int) -> int { f(1) }\nlet _n = run(_q -> 2)\n",
     mended: null,
-    golden: "witness.av:2:17: error[closures.bare_seat]: a lambda's parameters stand in parentheses, and what stands before this `->` is in none\n   |\n 2 | let _n = run(_q -> 2)\n   |                 ^^\n  = help: wrap the parameter: `(q) -> …`, or all of them: `(a, b) -> …`",
+    golden: "witness.av:2:17: error[closures.bare_seat]: a lambda's parameters must be in parentheses, and there are none before this `->`\n   |\n 2 | let _n = run(_q -> 2)\n   |                 ^^\n  = help: wrap the parameter: `(q) -> …`, or all of them: `(a, b) -> …`",
 }
 
 /// Why a closure is lowered over no seats but its own: its binders were read as `own`, and the fn it is called as has `met`.
@@ -300,31 +307,31 @@ export fn closure_misread(own: string, met: string) -> AvraVoice {
 @voice
 export const CLOSURES_MUT_MISMATCH: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("closures.mut_mismatch"),
-    law: "a fn that writes through a seat fills no seat that promised not to write — this is \${given}, and \${wanted} is wanted here",
-    help: "mark the wanted seat `mut` — `fn(mut T)` — or hand a fn whose seats write nothing",
+    law: "expected \${wanted}, found \${given}: this function may change an argument that must not change",
+    help: "declare the parameter `mut` in the expected type, `fn(mut T)`, or pass a function that changes nothing",
     witness: "fn cleared(mut xs: List<int>) { xs[0] = 0 }\n\nfn each(f: fn(List<int>), xs: List<int>) { f(xs) }\n\neach(cleared, [1, 2])\n",
     mended: "fn cleared(mut xs: List<int>) { xs[0] = 0 }\n\nfn each(f: fn(mut List<int>), mut xs: List<int>) { f(xs) }\n\nmut xs = [1, 2]\neach(cleared, xs)\n",
-    golden: "witness.av:5:6: error[closures.mut_mismatch]: a fn that writes through a seat fills no seat that promised not to write — this is `fn(mut List<int>)`, and `fn(List<int>)` is wanted here\n   |\n 5 | each(cleared, [1, 2])\n   |      ^^^^^^^\n  = help: mark the wanted seat `mut` — `fn(mut T)` — or hand a fn whose seats write nothing",
+    golden: "witness.av:5:6: error[closures.mut_mismatch]: expected `fn(List<int>)`, found `fn(mut List<int>)`: this function may change an argument that must not change\n   |\n 5 | each(cleared, [1, 2])\n   |      ^^^^^^^\n  = help: declare the parameter `mut` in the expected type, `fn(mut T)`, or pass a function that changes nothing",
 }
 
 /// A `mut` seat writes what it is handed, so a place a write may land fills it.
 @voice
 export const CLOSURES_MUT_ARGUMENT: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("closures.mut_argument"),
-    law: "`\${arg}` fills a seat that writes through it, and a seat that writes is filled by a `mut` place — a `mut` binding, a `mut` seat, or a path from one",
-    help: "copy it into a `mut` binding first — `mut b = \${arg}` — and hand that",
+    law: "`\${arg}` is passed to a `mut` parameter, but \${why}",
+    help: "copy it into a `mut` variable first, `mut b = \${arg}`, and pass that",
     witness: "fn cleared(mut xs: List<int>) { xs[0] = 0 }\n\nlet xs = [1, 2]\ncleared(xs)\n",
     mended: "fn cleared(mut xs: List<int>) { xs[0] = 0 }\n\nmut xs = [1, 2]\ncleared(xs)\n",
-    golden: "witness.av:4:9: error[closures.mut_argument]: `xs` fills a seat that writes through it, and a seat that writes is filled by a `mut` place — a `mut` binding, a `mut` seat, or a path from one\n   |\n 4 | cleared(xs)\n   |         ^^\n  = help: copy it into a `mut` binding first — `mut b = xs` — and hand that",
+    golden: "witness.av:4:9: error[closures.mut_argument]: `xs` is passed to a `mut` parameter, but it is not `mut`\n   |\n 4 | cleared(xs)\n   |         ^^\n  = help: copy it into a `mut` variable first, `mut b = xs`, and pass that",
 }
 
 /// What one seat of a call writes, no other seat of it reads: each would see the other at work.
 @voice
 export const CLOSURES_MUT_ALIASED: AvraVoiceRow = AvraVoiceRow {
     kind: voice_kind("closures.mut_aliased"),
-    law: "the seat `\${writer}` writes through `\${wrote}`, and the seat `\${other}` of the same call reaches it through `\${read}` — a place a seat writes through is handed to no other seat of its call",
-    help: "copy it first — `\${word} snapshot = \${read}` — and hand `snapshot` to `\${other}`",
+    law: "this call changes `\${wrote}` through the parameter `\${writer}`, and also passes it as `\${other}` through `\${read}`",
+    help: "copy it first, `\${word} snapshot = \${read}`, and pass `snapshot` as `\${other}`",
     witness: "fn both(mut a: List<int>, b: List<int>) -> int {\n    a[0] = 9\n    b[0]\n}\n\nmut xs = [1, 2]\nlet _ = both(xs, xs)\n",
     mended: "fn both(mut a: List<int>, b: List<int>) -> int {\n    a[0] = 9\n    b[0]\n}\n\nmut xs = [1, 2]\nlet snapshot = xs\nlet _ = both(xs, snapshot)\n",
-    golden: "witness.av:7:13: error[closures.mut_aliased]: the seat `a` writes through `xs`, and the seat `b` of the same call reaches it through `xs` — a place a seat writes through is handed to no other seat of its call\n   |\n 7 | let _ = both(xs, xs)\n   |             ^^^^^^^^\n  = help: copy it first — `let snapshot = xs` — and hand `snapshot` to `b`",
+    golden: "witness.av:7:13: error[closures.mut_aliased]: this call changes `xs` through the parameter `a`, and also passes it as `b` through `xs`\n   |\n 7 | let _ = both(xs, xs)\n   |             ^^^^^^^^\n  = help: copy it first, `let snapshot = xs`, and pass `snapshot` as `b`",
 }

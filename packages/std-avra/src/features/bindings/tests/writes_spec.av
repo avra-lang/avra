@@ -19,9 +19,7 @@ fn helps(text: string) -> string { built_from(["src/main.av", "${HEAD}${text}"])
 
 /// The refusal of a write into each of `values`, a line each.
 fn values_refused(values: List<string>) -> string {
-    values
-        .map((v) -> "`${v}` is a value no binding holds, and what is written into it no one reads")
-        .join("\n")
+    values.map((v) -> "`${v}` is not stored anywhere, so this change is lost").join("\n")
 }
 
 /// What `write` is refused with where a test found `h.at` and `h.b` present, the seat `h` marked `mark`.
@@ -113,7 +111,7 @@ spec "a write through a `?.`" {
                 typed_refusals("mut a: B? = b()\n(a)?.n = if a == null { 1 } else { null }"),
                 typed_refusals("mut a: B? = b()\na?.n = 3\na?.s = \"x\""),
             ].join("\n"),
-            "`a?.n` holds `int` where it stands, and what is written there may be absent\n`a?.n` holds `int` where it stands, and what is written there may be absent\n`(a)?.n` holds `int` where it stands, and what is written there may be absent\n",
+            "`a?.n` has type `int`, and the value assigned to it may be `null`\n`a?.n` has type `int`, and the value assigned to it may be `null`\n`(a)?.n` has type `int`, and the value assigned to it may be `null`\n",
         )
     }
     then "is taken a value whose absence is answered, whichever way it goes" {
@@ -131,7 +129,7 @@ spec "a write through a `?.`" {
     then "is refused a value whose absence is answered by another" {
         same(
             typed_refusals("mut a: B? = b()\nlet v: int? = 3\na?.n = v ?? null"),
-            "`a?.n` holds `int` where it stands, and what is written there may be absent",
+            "`a?.n` has type `int`, and the value assigned to it may be `null`",
         )
     }
     then "takes a value that may be absent where what it writes may be" {
@@ -143,7 +141,7 @@ spec "a write through a `?.`" {
         )
     }
     then "lands only where a write past what it steps through may" {
-        let unmarked = "is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may"
+        let unmarked = "cannot change `a?.n`: `a` is not `mut`"
         same(
             [
                 refusals("let a: B? = b()\na?.n = 3"),
@@ -151,7 +149,7 @@ spec "a write through a `?.`" {
                 refusals("fn some() -> B? { null }\nsome()?.n = 3"),
                 refusals("mut a: B? = b()\n(if a == null { a } else { null })?.n = 3"),
             ].join("\n"),
-            "`a?.n` ${unmarked}\n`a?.n` ${unmarked}\n${values_refused(["some()", "(if a == null { a } else { null })"])}",
+            "${unmarked}\n${unmarked}\n${values_refused(["some()", "(if a == null { a } else { null })"])}",
         )
     }
 }
@@ -166,14 +164,14 @@ spec "a write past what a `?.` answers" {
                 refusals("${r}m?.r?.n = 3 }"),
                 refusals("${r}m?.r!.n = 3 }"),
             ].join("\n"),
-            "`R?` may be absent, and a value that may be absent has no member `n`\n`R?` may be absent, and a value that may be absent has no member `n`\n\n",
+            "`R?` may be `null`, so `n` cannot be used on it directly\n`R?` may be `null`, so `n` cannot be used on it directly\n\n",
         )
     }
     then "asks at each member it steps through" {
         let o = "type M = { r: R }\ntype O = { m: M }\nfn f(mut o: O?) { "
         same(
             [helps("${o}o?.m?.r.n = 3 }"), helps("${o}o?.m.r.n = 3 }")].join("\n"),
-            "reach through the absence with `?.n`, answer it first with `??`, or name what is there: `let v? = … else { … }`\nreach through the absence with `?.r`, answer it first with `??`, or name what is there: `let v? = … else { … }`",
+            "write `?.n`, give a value for `null` with `??`, or unwrap it first: `let v? = … else { … }`\nwrite `?.r`, give a value for `null` with `??`, or unwrap it first: `let v? = … else { … }`",
         )
     }
 }
@@ -220,7 +218,6 @@ spec "a write into a value no binding holds" {
 
 spec "a write through parentheses" {
     then "is refused where the place in them starts at no `mut` binding, as it is without them" {
-        let fixed = "is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may"
         same(
             [
                 refusals("let k = b()\n(k).bump()"),
@@ -228,7 +225,12 @@ spec "a write through parentheses" {
                 refusals("let k = all()\n(k[0]).n = 2"),
                 refusals("for k in all() { ((k)).xs[0] = 2 }"),
             ].join("\n"),
-            ["k", "k", "(k[0]).n", "((k)).xs[0]"].map((at) -> "`${at}` ${fixed}").join("\n"),
+            [
+                "cannot change `k`: it is not `mut`",
+                "cannot change `k`: it is not `mut`",
+                "cannot change `(k[0]).n`: `k` is not `mut`",
+                "cannot change `((k)).xs[0]`: `k` is not `mut`",
+            ].join("\n"),
         )
     }
     then "lands in what a test found there, whatever stands about the place, and is refused where its binding is no `mut` one" {
@@ -241,12 +243,11 @@ spec "a write through parentheses" {
             "h.at!.n = 2",
             "on((h.b))",
         ]
-        let fixed = "is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may"
         same(
             writes.map((w) -> found("mut ", w)).join("") +
                 found("", "(h.at).n = 2") +
                 found("", "((h).at).bump()"),
-            "`(h.at).n` ${fixed}`h` ${fixed}",
+            "cannot change `(h.at).n`: `h` is not `mut`cannot change `h`: it is not `mut`",
         )
     }
     then "is refused where a test found the place and it was written since, as it is without them" {
@@ -262,7 +263,8 @@ spec "a write through parentheses" {
         )
     }
     then "is refused in a seat that writes where the place is no `mut` one, and where an operator computes it" {
-        let seat = "fills a seat that writes through it, and a seat that writes is filled by a `mut` place — a `mut` binding, a `mut` seat, or a path from one"
+        let seat = "is passed to a `mut` parameter, but"
+        let unplaced = "${seat} it is not a variable or a part of one"
         same(
             [
                 refusals("let k = b()\non((k))"),
@@ -270,9 +272,12 @@ spec "a write through parentheses" {
                 refusals("mut k = b()\noff(-k.n)"),
                 refusals("let k = b()\non(if true { k } else { b() })"),
             ].join("\n"),
-            ["(k)", "(k[0])", "-k.n", "if true { k } else { b() }"]
-                .map((at) -> "`${at}` ${seat}")
-                .join("\n"),
+            [
+                "`(k)` ${seat} `k` is not `mut`",
+                "`(k[0])` ${seat} `k` is not `mut`",
+                "`-k.n` ${unplaced}",
+                "`if true { k } else { b() }` ${unplaced}",
+            ].join("\n"),
         )
     }
 }
